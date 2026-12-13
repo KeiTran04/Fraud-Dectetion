@@ -1,0 +1,83 @@
+{
+  "uid": "fraud-poc",
+  "title": "Fraud POC — alerts, latency, review",
+  "timezone": "utc",
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Alerts per minute by rule",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 14, "x": 0, "y": 0},
+      "fieldConfig": {
+        "defaults": {"custom": {"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT date_trunc('minute', created_at) AS time, rule_id, count(*)::float AS value FROM alerts WHERE $__timeFilter(created_at) GROUP BY 1, 2 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Blocked cards",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 4, "w": 5, "x": 14, "y": 0},
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) AS blocked FROM cards_state WHERE status = 'BLOCKED'"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Review queue (PENDING)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 4, "w": 5, "x": 19, "y": 0},
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(*) AS pending FROM alerts WHERE status = 'PENDING'"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Detection latency p50 / p95 (s)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 14, "x": 0, "y": 8},
+      "fieldConfig": {
+        "defaults": {"unit": "s", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT date_trunc('minute', detection_ts) AS time, percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM detection_ts - transaction_time)) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM detection_ts - transaction_time)) AS p95 FROM alerts WHERE $__timeFilter(detection_ts) GROUP BY 1 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Review queue",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 10, "x": 14, "y": 4},
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT card_id, rule_id, risk_score, amount, transaction_time, status FROM alerts WHERE status = 'PENDING' ORDER BY created_at DESC LIMIT 50"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39
+}

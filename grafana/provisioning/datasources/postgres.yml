@@ -1,0 +1,15 @@
+apiVersion: 1
+
+datasources:
+  - name: fraud-pg
+    uid: fraudpg
+    type: postgres
+    url: postgres:5432
+    database: fraud
+    user: fraud
+    secureJsonData:
+      password: fraud
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false

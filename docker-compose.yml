@@ -1,0 +1,122 @@
+name: fraud-poc
+
+# Everything talks over the compose network; only the ports you need are published.
+# Services retry their own connections, so plain `depends_on` is enough.
+
+x-app-env: &app-env
+  KAFKA_BROKERS: kafka:9092
+  POSTGRES_DSN: postgresql://fraud:fraud@postgres:5432/fraud
+  MINIO_ENDPOINT: http://s3:8333
+  MINIO_ACCESS_KEY: admin
+  MINIO_SECRET_KEY: password
+  PARTITIONS: ${PARTITIONS:-6}
+
+services:
+  kafka:
+    image: apache/kafka:3.8.1
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      # single broker: transactional producers (EXACTLY_ONCE) need these at 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_MS: 21600000
+      KAFKA_LOG_RETENTION_BYTES: 10737418240
+    ports:
+      - "9092:9092"
+
+  postgres:
+    image: postgres:16.3-alpine
+    environment:
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      POSTGRES_DB: fraud
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  # S3-compatible store for the lake. MinIO's community images were pulled from
+  # Docker Hub in 2025, so this is SeaweedFS behind the same S3 API and the same
+  # env var names.
+  s3:
+    image: chrislusf/seaweedfs:latest
+    command: server -s3 -dir=/data -s3.port=8333
+    volumes:
+      - s3-data:/data
+    ports:
+      - "8333:8333"
+
+  flink:
+    build:
+      context: .
+      dockerfile: Dockerfile.flink
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      FLINK_PARALLELISM: ${FLINK_PARALLELISM:-6}
+      CHECKPOINT_DIR: file:///checkpoints
+      CHECKPOINT_MS: 3000
+      WATERMARK_SEC: 10
+      STATE_BACKEND: hashmap
+      JAVA_TOOL_OPTIONS: -Xmx3g
+    volumes:
+      - flink-checkpoints:/checkpoints
+    depends_on: [kafka]
+
+  blocker:
+    build: .
+    restart: unless-stopped
+    command: uvicorn blocker.main:app --host 0.0.0.0 --port 8000
+    environment:
+      <<: *app-env
+    ports:
+      - "8000:8000"
+    depends_on: [kafka, postgres]
+
+  generator:
+    build: .
+    restart: unless-stopped
+    command: python -m generator.generator
+    environment:
+      <<: *app-env
+      TPS: ${TPS:-500}
+      FRAUD_RATE: ${FRAUD_RATE:-0.02}
+      LATE_RATE: ${LATE_RATE:-0.05}
+    depends_on: [kafka]
+
+  lake-writer:
+    build: .
+    restart: unless-stopped
+    command: python -m jobs.lake_writer
+    environment:
+      <<: *app-env
+      LAKE_FLUSH_SEC: 60
+    depends_on: [kafka, s3]
+
+  grafana:
+    image: grafana/grafana:10.4.3
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on: [postgres]
+
+volumes:
+  pgdata:
+  s3-data:
+  flink-checkpoints:

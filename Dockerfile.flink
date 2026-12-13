@@ -1,0 +1,22 @@
+# Python 3.10: PyFlink 1.18 pins pemja 0.3.0, which has no build path on 3.11.
+# bookworm: trixie dropped openjdk-17, and Flink 1.18 does not support Java 21.
+FROM python:3.10-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-17-jre-headless curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1
+
+# Only PyFlink here: its numpy/pyarrow pins conflict with the app services' ones.
+COPY requirements-flink.txt .
+RUN pip install --no-cache-dir -r requirements-flink.txt
+
+# PyFlink loads connectors from a jar; version must match Flink 1.18
+RUN mkdir -p /opt/flink-jars && curl -fsSL -o /opt/flink-jars/flink-sql-connector-kafka-3.2.0-1.18.jar \
+    https://repo.maven.apache.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.2.0-1.18/flink-sql-connector-kafka-3.2.0-1.18.jar
+
+COPY . .
+
+CMD ["python", "-m", "jobs.fraud_job"]
