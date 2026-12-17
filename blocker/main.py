@@ -16,8 +16,8 @@ from fastapi import FastAPI, HTTPException
 from kafka import TopicPartition
 from pydantic import BaseModel
 
+from blocker.logic import alert_outcome, block_card
 from common import connect_db, ensure_topics, new_consumer
-from rules import RULE_LATE
 from settings import cfg
 
 log = logging.getLogger("blocker")
@@ -41,17 +41,10 @@ def handle_alert(conn, alert):
     """Idempotent: same alert twice changes nothing, flags the card once.
     Block and alert share one transaction, block first."""
     risk = float(alert["risk_score"])
-    late = alert["rule_id"] == RULE_LATE
-    blocking = not late and risk >= cfg.auto_block_risk
-    status = "LATE" if late else ("AUTO_BLOCKED" if blocking else "PENDING")
-
-    if blocking:
-        conn.execute(
-            """INSERT INTO cards_state (card_id, status, blocked_at, reason_alert_id)
-               VALUES (%s, 'BLOCKED', now(), %s)
-               ON CONFLICT (card_id) DO NOTHING""",
-            (alert["card_id"], alert["alert_id"]),
-        )
+    blocking, status = alert_outcome(alert, cfg.auto_block_risk)
+    # Blocks an ACTIVE card too (re-block after an analyst unblock), which a
+    # plain ON CONFLICT DO NOTHING did not.
+    blocked = block_card(conn, alert["card_id"], alert["alert_id"]) if blocking else False
     inserted = conn.execute(
         INSERT_ALERT,
         (
@@ -69,7 +62,7 @@ def handle_alert(conn, alert):
             status,
         ),
     ).fetchone()
-    if blocking and inserted:
+    if blocked and inserted:
         conn.execute(
             """INSERT INTO audit_log (alert_id, actor, action, note)
                VALUES (%s, 'blocker', 'BLOCK', %s)""",
@@ -83,7 +76,7 @@ def handle_alert(conn, alert):
 def consume_forever():
     ensure_topics([cfg.topic_alerts])
     consumer = new_consumer("blocker", [cfg.topic_alerts])
-    conn = connect_db()  # one connection: R2 can legitimately fire hundreds/s
+    conn = connect_db()  # one connection: this service is low-rate
     for message in consumer:
         try:
             handle_alert(conn, message.value)
@@ -121,12 +114,7 @@ class Review(BaseModel):
 @app.post("/cards/{card_id}/block")
 def block(card_id: str, body: BlockRequest):
     with connect_db() as conn:
-        cur = conn.execute(
-            """INSERT INTO cards_state (card_id, status, blocked_at, reason_alert_id)
-               VALUES (%s, 'BLOCKED', now(), %s) ON CONFLICT (card_id) DO NOTHING""",
-            (card_id, body.alert_id),
-        )
-        if cur.rowcount == 0:
+        if not block_card(conn, card_id, body.alert_id):
             raise HTTPException(409, "already blocked")
         conn.execute(
             """INSERT INTO audit_log (alert_id, actor, action, note)
@@ -185,11 +173,7 @@ def review(alert_id: str, body: Review):
         if row is None:
             raise HTTPException(404, "unknown or already reviewed alert")
         if body.decision == "block":
-            conn.execute(
-                """INSERT INTO cards_state (card_id, status, blocked_at, reason_alert_id)
-                   VALUES (%s, 'BLOCKED', now(), %s) ON CONFLICT (card_id) DO NOTHING""",
-                (row[0], alert_id),
-            )
+            block_card(conn, row[0], alert_id)
         conn.execute(
             """INSERT INTO audit_log (alert_id, actor, action, note)
                VALUES (%s, %s, %s, %s)""",

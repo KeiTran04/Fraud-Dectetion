@@ -68,6 +68,11 @@ services:
       CHECKPOINT_MS: 3000
       WATERMARK_SEC: 10
       STATE_BACKEND: hashmap
+      # Local/MiniCluster defaults to PyFlink's loopback workers (threads in the
+      # client process, one GIL -> ~530 rec/s ceiling at 539 in). Process mode
+      # spreads the 6 subtasks over real worker processes.
+      _python_worker_execution_mode: process
+      RESTORE_CHECKPOINT: ${RESTORE_CHECKPOINT:-1}
       JAVA_TOOL_OPTIONS: -Xmx3g
     volumes:
       - flink-checkpoints:/checkpoints
@@ -90,6 +95,7 @@ services:
     environment:
       <<: *app-env
       TPS: ${TPS:-500}
+      CARDS: ${CARDS:-100000}
       FRAUD_RATE: ${FRAUD_RATE:-0.02}
       LATE_RATE: ${LATE_RATE:-0.05}
     depends_on: [kafka]

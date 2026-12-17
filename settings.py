@@ -49,7 +49,9 @@ class Config:
 
         # --- generator ------------------------------------------------------
         self.tps = int(os.getenv("TPS", "500"))
-        self.cards = int(os.getenv("CARDS", "10000"))
+        # 100k cards keeps normal traffic at ~1.5 txns/card/5min. With 10k cards
+        # every card exceeded R2's 5/5min and ~99.7% alerted every minute.
+        self.cards = int(os.getenv("CARDS", "100000"))
         self.fraud_rate = float(os.getenv("FRAUD_RATE", "0.02"))
         self.late_rate = float(os.getenv("LATE_RATE", "0.05"))
 

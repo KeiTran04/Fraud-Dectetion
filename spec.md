@@ -218,14 +218,19 @@ Alert schema (`fraud.alerts`):
 
 | Component | Version | Config chốt | RAM ước tính |
 |---|---|---|---|
-| Python generator | Python 3.10 + Faker + NumPy | 500 TPS default, flag `--tps 2000 --burst`, `--mode live\|replay --input ulb_sample.csv`, `key=card_id` bắt buộc cho cả transactions + alerts (giữ order theo thẻ, tránh out-of-order giả làm R1 miss); fraud inject 2% (ghi rõ, gốc PaySim ~0.13%), late 5%; **multiprocessing 2–4 workers / pre-generate buffer để đạt burst 2k** (đơn process Faker chỉ ~500–1500 TPS) | 300MB |
+| Python generator | Python 3.10 + NumPy | 500 TPS default, cấu hình qua env `TPS` (không có CLI flag); `key=card_id` bắt buộc (giữ order theo thẻ, tránh out-of-order giả làm R1 miss); fraud inject 2% (gốc PaySim ~0.13%) và gắn `is_fraud_label` để đo precision/recall offline; late 5%; **C1: live đơn process** — replay (`replay_sample.py`) và multiprocessing để đạt 2k TPS **chưa làm** | 300MB |
 | Kafka | 3.4.0 KRaft (không ZK) | 1 broker, `transactions` 6 parts rf=1, `fraud.alerts` 6 parts rf=1, `dead-letter` 1 part; **retention laptop `log.retention.ms=6h` + `retention.bytes=10GB` (lấy min, ~11GB)** — ghi rõ khác production 7d; scope C1 chỉ đảm bảo không mất khi chết TM (replay từ Kafka còn sống), không đảm bảo chết broker (rf=1); producer `enable.idempotence=true` | 2GB |
-| Flink | 1.18.1 (PyFlink), Hadoop S3A | JM 1GB, TM 3GB (heap) + RocksDB disk; parallelism 4 (sẵn sàng 6–8 cho 2k, distinct cards chốt 5k–10k để tính state); **checkpoint Job1 `EXACTLY_ONCE`, interval 3s, min-pause 1–2s, timeout 60s**, dir `s3://fraud-checkpoints/flink`; Job2 lake `AT_LEAST_ONCE` interval 30s + rolling-policy 60s (240 files/h ở p=4, 480/h ở p=8 < ngưỡng 500; 60s+30s=90s < SLO2 120s); state backend RocksDB incremental; watermark 10s; state TTL 24h | 4.5GB |
+| Flink | 1.18.1 (PyFlink), Hadoop S3A | JM 1GB, TM 3GB (heap) + RocksDB disk; parallelism 6 (`_python_worker_execution_mode=process`, vì local mặc định loopback = 1 GIL, trần ~530 tx/s); `CARDS=100000` mặc định — xem §10; **checkpoint Job1 `EXACTLY_ONCE`, interval 3s, min-pause 1–2s, timeout 60s**, dir `s3://fraud-checkpoints/flink`; Job2 lake `AT_LEAST_ONCE` interval 30s + rolling-policy 60s (240 files/h ở p=4, 480/h ở p=8 < ngưỡng 500; 60s+30s=90s < SLO2 120s); state backend RocksDB incremental; watermark 10s; state TTL 24h | 4.5GB |
 | Postgres | 16.3 | DB `fraud`, pool 20; DDL: `processed_alerts(alert_id TEXT PK, card_id TEXT, rule_id TEXT, window_start_ms BIGINT, trigger_txn_id TEXT, risk DOUBLE, transaction_time TIMESTAMPTZ, detection_ts TIMESTAMPTZ, amount BIGINT, fraud_reasons TEXT[], alert JSONB, status TEXT DEFAULT 'PENDING', decision TEXT, analyst TEXT, reviewed_at TIMESTAMPTZ, hold_ref TEXT, ts TIMESTAMPTZ DEFAULT now())` + index `(status, ts)`; `cards_state(card_id PK, status, blocked_at, reason)`; `audit_log(id SERIAL PK, alert_id, actor, action, note, ts)` | 800MB |
 | MinIO | RELEASE.2024-05-28T17-19-04Z | 2 buckets `fraud-warehouse`, `fraud-checkpoints`; user `admin/password` local (ghi rõ không dùng prod); path-style access | 500MB |
 | Grafana | 10.4 + Prometheus 2.53 + kafka-exporter | Datasource Postgres + Prometheus (Flink reporter :9249 + kafka-exporter); panels: p50/p95 latency, TPS in/out, consumer lag, checkpoint duration/size, alert rate by rule/country | 800MB |
 | DuckDB | 0.10.2 embedded | Đọc Parquet/MinIO audit, 3 query mẫu (recent frauds, rate by country, account profile) | 300MB |
 | **Tổng** | | | **~9GB, chừa ~5GB cho OS/Docker overhead** |
+
+> Code C1 thực tế (xem `sql/001_schema.sql`): bảng `alerts` thay cho `processed_alerts`;
+> `cards_state` thêm `released_at` + `reason_alert_id`; `audit_log` dùng `created_at` thay
+> `ts`. Không có Prometheus/kafka-exporter — Grafana chỉ đọc Postgres và thiếu panel
+> lag/checkpoint/TPS.
 
 Env chuẩn (để scale VM không đổi code):
 ```
@@ -247,8 +252,8 @@ DLQ: producer là Flink `DeserializationSchema fail → sideOutput → DLQ sink 
 ## 9. Data: tự sinh live + replay đối chứng
 
 - **Vì sao phải tự sinh:** real-time cần stream trôi liên tục để đo latency/watermark/checkpoint. File CSV tĩnh không có late/burst/replay offset → vô nghĩa cho streaming.
-- **Live (mặc định):** fork `Sparkov datagen_transaction.py`, chỉnh amount Gamma theo VND (BIGINT đồng), travel model VN, fraud profiles (R1/R2 injection burst), `--tps` điều chỉnh 500→2000 với **multiprocessing 2–4 workers**.
-- **Replay (đã chốt “Có”):** script `replay_sample.py` đọc 10k rows ULB/PaySim mẫu, ánh xạ về 19 fields trên, bơm vào Kafka với `transaction_time` nén thời gian (10x) để chứng minh job không overfit data tự sinh. Label giữ lại chỉ để tính precision/recall offline; **job strip `is_fraud_label` ngay sau source ở mode live.**
+- **Live (đã làm):** generator tự sinh (NumPy Gamma theo VND, BIGINT đồng), fraud profiles R1/R2, điều chỉnh bằng env `TPS`, `CARDS`, `FRAUD_RATE`, `LATE_RATE`; đơn process.
+- **Replay (đã chốt "Có" nhưng CHƯA làm):** ý định là `replay_sample.py` đọc 10k rows ULB/PaySim, ánh xạ 19 fields, bơm Kafka với `transaction_time` nén 10x. Khi làm: giữ `is_fraud_label` trong lake để tính precision/recall; job đã strip label ngay sau source.
 - Dữ liệu trích dẫn: ULB top-2 Kaggle, IEEE-CIS 1.35GB, PaySim 6.3M rows (EMSS 2016), Sparkov 169 stars MIT.
 
 ---
@@ -256,26 +261,31 @@ DLQ: producer là Flink `DeserializationSchema fail → sideOutput → DLQ sink 
 ## 10. Tính toán TPS 500 → 2k (chống OOM)
 
 - Payload ~1KB → 500 TPS = 0.5MB/s, 2k TPS = 2MB/s. Producer `key=card_id` bắt buộc để cùng thẻ vào cùng partition (giữ order small→large cho R1). 6 parts từ đầu (2k/6 ≈ 333 TPS/part).
-- State window 5p ở 2k TPS = 600k events trong RocksDB (spill disk, không để HashMap heap); distinct cards chốt 5k–10k để tính state vài trăm MB vừa TM 3GB.
+- State window 5p ở 2k TPS = 600k events trong RocksDB (spill disk, không để HashMap heap); **mặc định C1 `CARDS=100000`**: ~1.6 giao dịch/thẻ/5 phút, R2 (>5) còn ~15 alert/s (3% TPS), 10x ít hơn 10k thẻ (~166/s) nhưng vẫn ồn — muốn R2 thật sự hiếm phải nâng `R2_MAX_COUNT` hoặc giảm TPS. State 100k thẻ nên chạy RocksDB khi demo dài.
 - Checkpoint tách đôi: **Job1 interval 3s** (state vài MB flush ~100ms, không backpressure) để giữ SLO1; **Job2 interval 30s + rolling 60s** để small-files 240/h (p=4) / 480/h (p=8) < ngưỡng 500, tổng 90s < SLO2 120s. Degradation: nếu `checkpoint_duration p95>2s` ở burst → nâng Job1 lên 10s + nới SLO burst p95<12s.
 - Lên 2k chỉ tăng `FLINK_PARALLELISM=6–8` + thêm TM, không đổi job. Lên VM đổi `rf=1→3`, `CHECKPOINT_DIR` giữ nguyên S3 API.
 
 ---
 
-## 11. Validation (12 checks gọn từ 22 checks repo Mohamed, bỏ K8s)
+## 11. Validation (9 check trong `scripts/verify.py`)
 
-1. Compose 10 services `Up`.
-2. Kafka topics `transactions, fraud.alerts, dead-letter` tồn tại + có messages; **assert generator emit-rate ≥ target (500/burst 2000) trước khi đo Flink** (tránh đo nhầm trần generator đơn process).
-3. Flink job `RUNNING` qua REST (`/jobs`), không chỉ container running.
-4. `fraud.alerts` nhận events liên tục (sample 1 payload đúng schema alert).
-5. Consumer lag Flink <1000 (healthy), <10k (catching up), >10k FAIL.
-6. MinIO buckets tồn tại + có data (checkpoints + parquet).
-7. Postgres `processed_alerts` insert được, dedup `ON CONFLICT DO NOTHING` hoạt động (gửi trùng alert_id 2 lần → chỉ 1 row); review `UPDATE status` + audit ghi được.
-8. **Live injection test:** bơm 1 fraud R1 biết trước (20000 → 15000000/45s, key=card_id) → đợi ≤10s (checkpoint Job1 3s + EOS read_committed) phải thấy alert mới trong `fraud.alerts`.
-9. Late test: bơm event trễ 30s → không auto-khóa, xuất hiện ở side output/DLQ audit.
-10. Kill-TM test: `docker stop taskmanager` 30s → restart từ checkpoint, không mất alert (đếm trước/sau).
-11. Burst test: generator multiprocess 2k TPS 10p → p95 alert <10s, không OOM; disk check retention 6h/10GB không đầy.
-12. Throughput stats: in ra `raw / alerts / dead-letter` counts.
+`python -m scripts.verify` chạy các check sau (đỏ → exit 1):
+
+1. Kafka `transactions` + `fraud.alerts` có đúng `PARTITIONS` partition.
+2. Generator emit-rate ≥ 70% `TPS` (đo 5s) — tránh đo nhầm trần generator.
+3. R1 alerts đang chảy: topic tăng + có row `R1_SMALL_LARGE` trong 5 phút.
+4. **Blocker dedup + re-block:** gửi 1 alert 2 lần → 1 row; unblock thẻ → alert fraud mới phải khoá lại.
+5. Không có AUTO_BLOCKED alert nào (tạo sau lần release cuối) còn để thẻ ACTIVE.
+6. p95 latency R1-only < 8s, đo trên alert tươi 60s (loại backlog khi restart).
+7. R2 alert rate < 50/s trong 5 phút (10k thẻ bắn ~166/s; 100k thẻ đo được ~15/s).
+8. Parquet trên lake có file mới < 180s.
+9. Review queue + `audit_log` ghi được.
+
+Test thủ công / chưa tự động hoá: Flink job `RUNNING` qua REST; live-injection R1 ≤10s;
+late 30s → `LATE_DATA`; kill-TM + restore; burst 2k 10 phút; retention 6h/10GB.
+
+> Code dùng bảng `alerts` (dedup theo `alert_id`) thay cho `processed_alerts` của spec cũ,
+> và **không có `dead-letter`/DLQ** — record hỏng bị log rồi bỏ.
 
 ---
 
@@ -297,7 +307,7 @@ DLQ: producer là Flink `DeserializationSchema fail → sideOutput → DLQ sink 
 
 ---
 
-*Duyệt spec này là đủ để viết `docker-compose.yml`, PyFlink `fraud_job.py` (R1+R2 event-time), `generator.py` (live+replay VND), `blocker-service` (dedup Postgres), Grafana dashboards và script validation 12 checks.*
+*Duyệt spec này là đủ để viết `docker-compose.yml`, PyFlink `fraud_job.py` (R1+R2 event-time), `generator.py` (live VND), `blocker-service` (dedup Postgres), Grafana dashboards và script validation 9 checks.*
 
 ---
 

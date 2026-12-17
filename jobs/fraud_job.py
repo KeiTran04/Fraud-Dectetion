@@ -9,9 +9,9 @@ Three deliberate deviations from the spec, all to avoid losing alerts:
 * late records are compared against the watermark before they reach a rule (an
   event-time KeyedProcessFunction does not drop them by itself) and leave on a
   side output flagged `LATE_DATA` instead of being scored;
-* event time comes from the Kafka record timestamp (the generator sets it from
-  `transaction_time`), because PyFlink 1.18 ignores a Python timestamp assigner
-  on `from_source`;
+* the watermark advances on the Kafka record timestamp (PyFlink 1.18 ignores a
+  Python timestamp assigner on `from_source`); the generator sets that timestamp
+  from `transaction_time`, and the rules score the same `transaction_time`;
 * `with_idleness` is set so one quiet partition cannot stall the watermark.
 
 `shortcut:` one JVM MiniCluster in a container instead of JM + TM. Same job
@@ -20,7 +20,6 @@ code; switch to a session cluster when you need more than one machine.
 import json
 import logging
 import time
-from datetime import datetime
 
 from pyflink.common import Configuration, Duration, Types
 from pyflink.common.serialization import SimpleStringSchema
@@ -38,26 +37,13 @@ from pyflink.datastream.functions import KeyedProcessFunction
 from pyflink.datastream.state import StateTtlConfig, ValueStateDescriptor
 
 from jobs.checkpoints import latest_checkpoint
+from jobs.events import is_late, parse_transaction
 from rules import R1SmallToLarge, R2Velocity, RULE_LATE, build_alert
 from settings import cfg
 
 log = logging.getLogger("fraud-job")
 KAFKA_JAR = "file:///opt/flink-jars/flink-sql-connector-kafka-3.2.0-1.18.jar"
 LATE_TAG = OutputTag("late", Types.PICKLED_BYTE_ARRAY())
-
-
-def parse(raw):
-    """JSON -> dict with `ts_ms`. Returns None for records we cannot use."""
-    try:
-        txn = json.loads(raw)
-        txn["ts_ms"] = int(
-            datetime.fromisoformat(txn["transaction_time"].replace("Z", "+00:00")).timestamp()
-            * 1000
-        )
-        return txn
-    except Exception:
-        log.warning("dropping unparseable record: %.200s", raw)
-        return None
 
 
 class Detector(KeyedProcessFunction):
@@ -80,8 +66,7 @@ class Detector(KeyedProcessFunction):
         self.r2 = R2Velocity(**self.r2_params)
 
     def process_element(self, txn, ctx):
-        watermark = ctx.timer_service().current_watermark()
-        if watermark is not None and ctx.timestamp() is not None and ctx.timestamp() < watermark:
+        if is_late(ctx.timestamp(), ctx.timer_service().current_watermark()):
             yield LATE_TAG, txn
             return
 
@@ -139,7 +124,7 @@ def main():
 
     txns = (
         env.from_source(source, watermark, "transactions")
-        .map(parse)
+        .map(parse_transaction)
         .filter(lambda txn: txn is not None)
     )
 
