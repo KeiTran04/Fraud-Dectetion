@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE INDEX IF NOT EXISTS alerts_status_created ON alerts (status, created_at DESC);
 CREATE INDEX IF NOT EXISTS alerts_card_detection ON alerts (card_id, detection_ts DESC);
+CREATE INDEX IF NOT EXISTS alerts_created ON alerts (created_at);  -- retention purge
 
 CREATE TABLE IF NOT EXISTS cards_state (
     card_id         TEXT PRIMARY KEY,
@@ -38,3 +39,5 @@ CREATE TABLE IF NOT EXISTS audit_log (
     note       TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS audit_created ON audit_log (created_at);  -- retention purge

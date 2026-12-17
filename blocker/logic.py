@@ -27,3 +27,39 @@ def alert_outcome(alert, auto_block_risk):
 def block_card(conn, card_id, alert_id):
     """Block now; returns True only if this call actually changed the card."""
     return conn.execute(BLOCK_CARD, (card_id, alert_id)).rowcount > 0
+
+
+def consume_batch(conn, tp, messages, consumer, apply):
+    """Apply one partition's poll batch in ONE Postgres transaction.
+
+    The consumer offset is committed only after Postgres commits, so a crash
+    between the two re-delivers (idempotent) instead of skipping. On failure
+    the transaction is rolled back and the consumer rewinds to the failed
+    message. Returns (failed_message, error) or (None, None).
+    """
+    for msg in messages:
+        try:
+            apply(conn, msg.value)
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass  # broken connection: the caller reconnects
+            consumer.seek(tp, msg.offset)
+            return msg, exc
+    conn.commit()
+    consumer.commit({tp: messages[-1].offset + 1})
+    return None, None
+
+
+def purge_old(conn, hours):
+    """Delete alerts (and audit rows) older than `hours`. Returns counts."""
+    alerts = conn.execute(
+        "DELETE FROM alerts WHERE created_at < now() - make_interval(hours => %s)",
+        (hours,),
+    ).rowcount
+    audit = conn.execute(
+        "DELETE FROM audit_log WHERE created_at < now() - make_interval(hours => %s)",
+        (hours,),
+    ).rowcount
+    return alerts, audit

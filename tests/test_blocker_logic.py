@@ -1,4 +1,10 @@
-from blocker.logic import BLOCK_CARD, alert_outcome, block_card
+from blocker.logic import (
+    BLOCK_CARD,
+    alert_outcome,
+    block_card,
+    consume_batch,
+    purge_old,
+)
 
 
 def test_high_risk_rule_auto_blocks():
@@ -48,3 +54,79 @@ def test_block_card_reports_when_it_blocked():
 
 def test_block_card_reports_when_already_blocked():
     assert block_card(_Conn(rowcount=0), "CARD_1", "a1") is False
+
+
+class _Msg:
+    def __init__(self, offset, value):
+        self.offset = offset
+        self.value = value
+
+
+class _BatchConsumer:
+    def __init__(self):
+        self.seeks = []
+        self.commits = []
+
+    def seek(self, tp, offset):
+        self.seeks.append((tp, offset))
+
+    def commit(self, offsets):
+        self.commits.append(offsets)
+
+
+class _BatchConn:
+    def __init__(self, fail_on=None):
+        self.fail_on = fail_on
+        self.applied = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+def _apply(fail_on=None):
+    def apply(conn, value):
+        if value == fail_on:
+            raise RuntimeError(f"bad alert {value}")
+        conn.applied.append(value)
+    return apply
+
+
+def test_batch_commits_postgres_then_consumer_once_for_all_messages():
+    tp = ("fraud.alerts", 3)
+    conn, consumer = _BatchConn(), _BatchConsumer()
+    msgs = [_Msg(10, "a"), _Msg(11, "b"), _Msg(12, "c")]
+
+    assert consume_batch(conn, tp, msgs, consumer, _apply()) == (None, None)
+    assert conn.applied == ["a", "b", "c"]
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+    assert consumer.commits == [{tp: 13}]
+    assert consumer.seeks == []
+
+
+def test_batch_failure_rolls_back_and_rewinds_to_the_failed_offset():
+    tp = ("fraud.alerts", 3)
+    conn, consumer = _BatchConn(), _BatchConsumer()
+    msgs = [_Msg(10, "a"), _Msg(11, "bad"), _Msg(12, "c")]
+
+    failed, err = consume_batch(conn, tp, msgs, consumer, _apply(fail_on="bad"))
+    assert failed is msgs[1]
+    assert "bad alert" in str(err)
+    assert conn.rollbacks == 1
+    assert conn.commits == 0
+    assert consumer.commits == []  # offset not advanced past the failure
+    assert consumer.seeks == [(tp, 11)]
+
+
+def test_purge_old_deletes_alerts_and_audit_by_age():
+    conn = _Conn(rowcount=7)
+    assert purge_old(conn, 24) == (7, 7)
+    sqls = [sql for sql, _ in conn.calls]
+    assert any("DELETE FROM alerts" in s for s in sqls)
+    assert any("DELETE FROM audit_log" in s for s in sqls)
+    assert all(params == (24,) for _, params in conn.calls)

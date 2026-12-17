@@ -30,8 +30,20 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_RETENTION_MS: 21600000
       KAFKA_LOG_RETENTION_BYTES: 10737418240
+      # No accidental 1-partition topics: the one-shot `topics` service creates them.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
     ports:
       - "9092:9092"
+
+  # One-shot: create transactions + fraud.alerts with PARTITIONS partitions before
+  # any consumer subscribes (Flink cannot import common; it needs kafka-python).
+  topics:
+    build: .
+    command: python -c "from common import ensure_topics; from settings import cfg; ensure_topics([cfg.topic_transactions, cfg.topic_alerts])"
+    environment:
+      <<: *app-env
+    depends_on: [kafka]
+    restart: "no"
 
   postgres:
     image: postgres:16.3-alpine
@@ -76,7 +88,11 @@ services:
       JAVA_TOOL_OPTIONS: -Xmx3g
     volumes:
       - flink-checkpoints:/checkpoints
-    depends_on: [kafka]
+    depends_on:
+      kafka:
+        condition: service_started
+      topics:
+        condition: service_completed_successfully
 
   blocker:
     build: .
@@ -84,6 +100,7 @@ services:
     command: uvicorn blocker.main:app --host 0.0.0.0 --port 8000
     environment:
       <<: *app-env
+      ALERT_RETENTION_HOURS: ${ALERT_RETENTION_HOURS:-24}
     ports:
       - "8000:8000"
     depends_on: [kafka, postgres]

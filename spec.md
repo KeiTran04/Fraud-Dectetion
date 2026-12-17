@@ -231,6 +231,12 @@ Alert schema (`fraud.alerts`):
 > `cards_state` thêm `released_at` + `reason_alert_id`; `audit_log` dùng `created_at` thay
 > `ts`. Không có Prometheus/kafka-exporter — Grafana chỉ đọc Postgres và thiếu panel
 > lag/checkpoint/TPS.
+>
+> Bổ sung vận hành ngoài spec: broker tắt `auto.create.topics.enable`, service one-shot
+> `topics` tạo topic đúng `PARTITIONS` và `ensure_topics` từ chối topic sai số partition;
+> blocker commit offset theo batch sau khi transaction Postgres commit, có `/health` và
+> vòng reconnect; `ALERT_RETENTION_HOURS` (mặc định 24, 0 = tắt) xoá `alerts`/`audit_log` cũ
+> mỗi 10 phút (index `created_at` trên hai bảng).
 
 Env chuẩn (để scale VM không đổi code):
 ```

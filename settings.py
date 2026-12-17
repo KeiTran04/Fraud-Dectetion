@@ -39,6 +39,10 @@ class Config:
         self.r2_max_risk = float(os.getenv("R2_MAX_RISK", "0.89"))
         self.auto_block_risk = float(os.getenv("AUTO_BLOCK_RISK", "0.90"))
 
+        # --- blocker --------------------------------------------------------
+        # alerts (and audit rows) older than this are purged; 0 disables the purge.
+        self.alert_retention_hours = int(os.getenv("ALERT_RETENTION_HOURS", "24"))
+
         # --- lake -----------------------------------------------------------
         self.minio_endpoint = os.getenv("MINIO_ENDPOINT", "http://localhost:8333")
         self.minio_access_key = os.getenv("MINIO_ACCESS_KEY", "admin")

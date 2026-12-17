@@ -43,8 +43,8 @@ jobs/
   events.py     parse + late-check thuần stdlib (test được, không cần Flink)
   checkpoints.py chọn checkpoint hoàn chỉnh mới nhất để restore (stdlib, có test riêng)
   lake_writer.py consumer → parquet trên S3 (đường không critical)
-blocker/main.py consumer + API vận hành (block/unblock/review) trong 1 process
-blocker/logic.py quyết định chặn + SQL khoá thẻ (stdlib thuần, test được)
+blocker/main.py consumer (batch-commit, reconnect loop, `/health`, purge thread) + API vận hành
+blocker/logic.py quyết định chặn, SQL khoá thẻ, consume_batch, purge_old (stdlib thuần, test được)
 generator/    sinh 500 TPS, key=card_id, inject 2% fraud có nhãn, 5% late
   model.py    shape 19 field + balance theo thẻ (stdlib, test được)
 sql/          schema Postgres (alerts, cards_state, audit_log)
@@ -92,6 +92,9 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
 | no lost blocks | 0 |
 | lake parquet fresh | 18 file, file mới nhất 13s (SLO2 < 120s + flush) |
 | blocker lag | ~2600 alert/phút, alert mới nhất trễ ~6s (chủ yếu chờ checkpoint commit) |
+| topics | broker tắt auto-create; service one-shot `topics` tạo `transactions` + `fraud.alerts` 6 partition rồi thoát 0, Flink chỉ start sau đó |
+| blocker resilience | `docker compose stop kafka` → health vẫn 200 vì poll rỗng đều (xem giới hạn); `start kafka` → consumer gặp `CommitFailedError`, tự reconnect sau 5s, tiêu thụ tiếp, chạy lại `verify.py` **9/9 PASS** |
+| purge | chèn alert + audit row `created_at` 50h trước → `purge_old(conn, 24)` xoá đúng (1,1), alert thật không bị xoá |
 
 Đo 2026-12-13 (trước thay đổi `CARDS`/nhãn/process mode), vẫn đúng phần lớn:
 
@@ -123,10 +126,17 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
   (thêm query vào `scripts/audit.py`). Hiện chưa có query này.
 - Không có DLQ: record hỏng bị log và bỏ (generator luôn đúng schema).
 - Không có auth trên API, không Prometheus/kafka-exporter (Grafana chỉ đọc Postgres).
-- **Chưa xử lý:** consumer của blocker chạy 1 thread, không health check; Kafka ngắt có thể
-  làm thread chết trong khi API vẫn trả 200. Kafka có thể auto-create `transactions` /
-  `fraud.alerts` với 1 partition nếu Flink subscribe trước generator. Cả hai đã ghi ở báo
-  cáo audit, chưa sửa trong đợt này.
+- **Health endpoint chỉ đo sức sống của vòng poll**, không đo broker: khi Kafka chết,
+  `consumer.poll()` vẫn trả rỗng mỗi giây nên `/health` còn 200 (thấy rõ qua
+  `last_alert_at` đứng yên); thread chết hoặc poll treo > 30s mới 503. Consumer tự retry +
+  reconnect 5s; Postgres lỗi thì rollback, seek lại message lỗi, thử lại. Alert batch
+  commit một transaction Postgres, offset Kafka commit sau khi Postgres commit (crash giữa
+  hai bước → redeliver, idempotent theo `alert_id`).
+- **Retention:** `ALERT_RETENTION_HOURS` (mặc định 24, `0` = giữ mãi); thread purge chạy
+  mỗi 10 phút, xoá `alerts` và `audit_log` cũ hơn ngưỡng (không đổi `cards_state`, thẻ đang
+  khoá vẫn khoá). Index `created_at` cho hai bảng nằm trong `sql/001_schema.sql` — volume
+  Postgres cũ phải `docker compose down -v` hoặc tự `CREATE INDEX`. Khoảng trước lần purge
+  đầu (và 10 phút giữa các lần) bảng vẫn phình theo lưu lượng.
 - Kill-TM test = `docker compose restart flink`; job tự restore checkpoint **hoàn chỉnh** mới
   nhất (checkpoint dở dang không có `_metadata` nên bị bỏ qua — đây là bug đã gặp và đã fix).
   Sau restart, job replay backlog; `verify.py` sẽ báo p95 cao cho tới khi đuổi kịp (~1–3 phút

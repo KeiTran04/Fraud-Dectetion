@@ -13,10 +13,11 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException
-from kafka import TopicPartition
+from fastapi.responses import JSONResponse
+from kafka import OffsetAndMetadata
 from pydantic import BaseModel
 
-from blocker.logic import alert_outcome, block_card
+from blocker.logic import alert_outcome, block_card, consume_batch, purge_old
 from common import connect_db, ensure_topics, new_consumer
 from settings import cfg
 
@@ -37,9 +38,10 @@ def _ts(value):
     return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
 
 
-def handle_alert(conn, alert):
+def handle_alert(conn, alert, commit=True):
     """Idempotent: same alert twice changes nothing, flags the card once.
-    Block and alert share one transaction, block first."""
+    Block and alert share one transaction, block first. The batch consumer
+    passes commit=False and commits the whole poll batch with its offsets."""
     risk = float(alert["risk_score"])
     blocking, status = alert_outcome(alert, cfg.auto_block_risk)
     # Blocks an ACTIVE card too (re-block after an analyst unblock), which a
@@ -68,27 +70,104 @@ def handle_alert(conn, alert):
                VALUES (%s, 'blocker', 'BLOCK', %s)""",
             (alert["alert_id"], f"auto block, risk {risk}"),
         )
-    conn.commit()
+    if commit:
+        conn.commit()
     if inserted:
         log.info("%s %s %s", status, alert["card_id"], alert["rule_id"])
 
 
-def consume_forever():
-    ensure_topics([cfg.topic_alerts])
-    consumer = new_consumer("blocker", [cfg.topic_alerts])
-    conn = connect_db()  # one connection: this service is low-rate
-    for message in consumer:
-        try:
-            handle_alert(conn, message.value)
-        except Exception:
-            log.exception("alert failed, will retry: %s", message.value.get("alert_id"))
-            conn.rollback()
-            if conn.closed:
+HEALTH = {
+    "connected_at": None,
+    "last_poll_at": None,
+    "last_alert_at": None,
+    "consumed": 0,
+    "last_error": None,
+}
+
+
+def _apply_alert(conn, value):
+    handle_alert(conn, value, commit=False)
+
+
+class _BatchConsumer:
+    """kafka-python commit() wants OffsetAndMetadata, not bare offsets."""
+
+    def __init__(self, consumer):
+        self._consumer = consumer
+
+    def seek(self, tp, offset):
+        self._consumer.seek(tp, offset)
+
+    def commit(self, offsets):
+        self._consumer.commit(
+            {tp: OffsetAndMetadata(off, "", -1) for tp, off in offsets.items()}
+        )
+
+
+def _consume(consumer):
+    conn = connect_db()
+    batch_consumer = _BatchConsumer(consumer)
+    while True:
+        batch = consumer.poll(timeout_ms=1000)
+        HEALTH["last_poll_at"] = time.time()
+        for tp, messages in batch.items():
+            if not messages:
+                continue
+            failed, err = consume_batch(conn, tp, messages, batch_consumer, _apply_alert)
+            if failed is None:
+                HEALTH["consumed"] += len(messages)
+                HEALTH["last_alert_at"] = time.time()
+                continue
+            HEALTH["last_error"] = repr(err)
+            log.error("alert failed, will retry: %s", failed.value.get("alert_id"),
+                      exc_info=err)
+            if conn.closed or conn.broken:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 conn = connect_db()
-            consumer.seek(TopicPartition(message.topic, message.partition), message.offset)
             time.sleep(1)
-            continue
-        consumer.commit()
+
+
+def consume_forever():
+    """Survives Kafka/Postgres errors instead of dying silently in its thread."""
+    while True:
+        consumer = None
+        try:
+            ensure_topics([cfg.topic_alerts])
+            consumer = new_consumer("blocker", [cfg.topic_alerts])
+            HEALTH["connected_at"] = time.time()
+            HEALTH["last_poll_at"] = time.time()
+            _consume(consumer)
+        except Exception as err:
+            HEALTH["connected_at"] = None
+            HEALTH["last_error"] = repr(err)
+            log.exception("consumer failed, reconnecting in 5s")
+            time.sleep(5)
+        finally:
+            if consumer is not None:
+                try:
+                    consumer.close()
+                except Exception:
+                    pass
+
+
+def purge_forever():
+    """Keep the alerts table bounded; runs every 10 minutes."""
+    hours = cfg.alert_retention_hours
+    if hours <= 0:
+        return
+    while True:
+        try:
+            with connect_db() as conn:
+                purged = purge_old(conn, hours)
+                conn.commit()
+            if any(purged):
+                log.info("purged %d alerts, %d audit rows older than %dh", *purged, hours)
+        except Exception:
+            log.exception("purge failed, will retry")
+        time.sleep(600)
 
 
 # --- operator API (mock card system) -------------------------------------
@@ -183,8 +262,16 @@ def review(alert_id: str, body: Review):
     return {"status": "ok"}
 
 
+@app.get("/health")
+def health():
+    last = HEALTH["last_poll_at"]
+    ok = HEALTH["connected_at"] is not None and last is not None and time.time() - last < 30
+    return JSONResponse(status_code=200 if ok else 503, content={"ok": ok, **HEALTH})
+
+
 @app.on_event("startup")
-def start_consumer():
+def start_background():
     import threading
 
     threading.Thread(target=consume_forever, daemon=True).start()
+    threading.Thread(target=purge_forever, daemon=True).start()
