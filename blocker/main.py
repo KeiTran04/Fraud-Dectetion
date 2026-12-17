@@ -9,10 +9,11 @@ At-least-once: the Kafka offset is committed only after the transaction commits,
 and a failed alert is re-delivered (seek back) rather than skipped.
 """
 import logging
+import secrets
 import time
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from kafka import OffsetAndMetadata
 from pydantic import BaseModel
@@ -23,6 +24,24 @@ from settings import cfg
 
 log = logging.getLogger("blocker")
 app = FastAPI(title="blocker")
+
+
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """Every endpoint except /health needs X-API-Key; unset config fails closed."""
+    if request.url.path != "/health":
+        key = cfg.api_key
+        if not key:
+            return JSONResponse(
+                status_code=503, content={"detail": "BLOCKER_API_KEY is not configured"}
+            )
+        provided = request.headers.get("X-API-Key", "")
+        if not secrets.compare_digest(provided, key):
+            return JSONResponse(
+                status_code=401, content={"detail": "missing or invalid X-API-Key"}
+            )
+    return await call_next(request)
+
 
 INSERT_ALERT = """
 INSERT INTO alerts (alert_id, transaction_id, card_id, account_id, rule_id,
@@ -41,9 +60,13 @@ def _ts(value):
 def handle_alert(conn, alert, commit=True):
     """Idempotent: same alert twice changes nothing, flags the card once.
     Block and alert share one transaction, block first. The batch consumer
-    passes commit=False and commits the whole poll batch with its offsets."""
+    passes commit=False and commits the whole poll batch with its offsets.
+    PASS alerts (risk < REVIEW_RISK) are skipped; late alerts are recorded as
+    PENDING for manual review and never auto-block."""
     risk = float(alert["risk_score"])
-    blocking, status = alert_outcome(alert, cfg.auto_block_risk)
+    blocking, status = alert_outcome(alert, cfg.auto_block_risk, cfg.review_risk)
+    if status == "PASS":
+        return  # below review risk: not an alert; the raw txn is already in the lake
     # Blocks an ACTIVE card too (re-block after an analyst unblock), which a
     # plain ON CONFLICT DO NOTHING did not.
     blocked = block_card(conn, alert["card_id"], alert["alert_id"]) if blocking else False

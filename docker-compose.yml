@@ -101,6 +101,8 @@ services:
     environment:
       <<: *app-env
       ALERT_RETENTION_HOURS: ${ALERT_RETENTION_HOURS:-24}
+      REVIEW_RISK: ${REVIEW_RISK:-0.60}
+      BLOCKER_API_KEY: ${BLOCKER_API_KEY:-local-dev-key}
     ports:
       - "8000:8000"
     depends_on: [kafka, postgres]

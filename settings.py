@@ -38,10 +38,14 @@ class Config:
         self.r2_base_risk = float(os.getenv("R2_BASE_RISK", "0.70"))
         self.r2_max_risk = float(os.getenv("R2_MAX_RISK", "0.89"))
         self.auto_block_risk = float(os.getenv("AUTO_BLOCK_RISK", "0.90"))
+        # below this score -> PASS, not stored as an alert (R1=0.95, R2=0.70-0.89)
+        self.review_risk = float(os.getenv("REVIEW_RISK", "0.60"))
 
         # --- blocker --------------------------------------------------------
         # alerts (and audit rows) older than this are purged; 0 disables the purge.
         self.alert_retention_hours = int(os.getenv("ALERT_RETENTION_HOURS", "24"))
+        # X-API-Key for every blocker endpoint except /health; empty fails closed.
+        self.api_key = os.getenv("BLOCKER_API_KEY", "")
 
         # --- lake -----------------------------------------------------------
         self.minio_endpoint = os.getenv("MINIO_ENDPOINT", "http://localhost:8333")

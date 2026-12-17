@@ -217,6 +217,79 @@ def review_table_works():
     return row is not None, "audit_log accepts writes"
 
 
+def late_goes_to_review():
+    """Late data is recorded for manual review (PENDING), never auto-blocked."""
+    with connect_db() as conn:
+        pending, total = conn.execute(
+            "SELECT count(*) FILTER (WHERE status = 'PENDING'), count(*) "
+            "FROM alerts WHERE rule_id = 'LATE_DATA' "
+            "AND created_at > now() - interval '2 minutes'"
+        ).fetchone()
+    return total > 0 and pending == total, f"{pending}/{total} recent LATE_DATA are PENDING review"
+
+
+def pass_not_stored():
+    """A score below REVIEW_RISK is PASS: no alert row, no card change."""
+    import uuid
+
+    from blocker.main import handle_alert
+
+    suffix = uuid.uuid4().hex[:10]
+    card = f"CARD_VERIFY_PASS_{suffix}"
+    alert = _test_alert(card, f"verify-{suffix}-pass", f"txn-{suffix}-pass")
+    alert["rule_id"] = "R2_VELOCITY"
+    alert["risk_score"] = 0.59
+    conn = connect_db()
+    try:
+        handle_alert(conn, alert, commit=False)
+        rows = conn.execute(
+            "SELECT count(*) FROM alerts WHERE alert_id = %s", (alert["alert_id"],)
+        ).fetchone()[0]
+        cards = conn.execute(
+            "SELECT count(*) FROM cards_state WHERE card_id = %s", (card,)
+        ).fetchone()[0]
+        conn.rollback()
+    finally:
+        conn.close()
+    return rows == 0 and cards == 0, f"PASS alert rows={rows} card rows={cards}"
+
+
+def _http(method, path, key=None):
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"http://localhost:8000{path}", method=method)
+    if key is not None:
+        req.add_header("X-API-Key", key)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as err:
+        return err.code
+
+
+def api_key_auth():
+    """Everything except /health requires the configured X-API-Key."""
+    health = _http("GET", "/health")
+    no_key = _http("GET", "/alerts")
+    wrong = _http("GET", "/alerts", "wrong-key")
+    good = _http("GET", "/alerts", cfg.api_key)
+    docs_no_key = _http("GET", "/docs")
+    docs_good = _http("GET", "/docs", cfg.api_key)
+    ok = (
+        health == 200
+        and no_key == 401
+        and wrong == 401
+        and good == 200
+        and docs_no_key == 401
+        and docs_good == 200
+    )
+    return ok, (
+        f"health={health} no_key={no_key} wrong={wrong} good={good} "
+        f"docs_no_key={docs_no_key} docs_good={docs_good}"
+    )
+
+
 def main():
     check("kafka topics with %d partitions" % cfg.partitions, topics)
     check("generator rate", generator_rate)
@@ -227,6 +300,9 @@ def main():
     check("R2 alert rate sane", r2_rate_sane)
     check("lake parquet fresh", lake_fresh)
     check("review + audit", review_table_works)
+    check("late data in review queue", late_goes_to_review)
+    check("PASS alert not stored", pass_not_stored)
+    check("blocker API key auth", api_key_auth)
 
     for ok, name, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name:<32} {detail}")

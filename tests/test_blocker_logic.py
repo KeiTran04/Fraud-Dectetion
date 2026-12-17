@@ -8,22 +8,42 @@ from blocker.logic import (
 
 
 def test_high_risk_rule_auto_blocks():
-    assert alert_outcome({"rule_id": "R1_SMALL_LARGE", "risk_score": 0.95}, 0.90) == (
+    assert alert_outcome({"rule_id": "R1_SMALL_LARGE", "risk_score": 0.95}, 0.90, 0.60) == (
         True, "AUTO_BLOCKED")
 
 
 def test_velocity_goes_to_review():
-    assert alert_outcome({"rule_id": "R2_VELOCITY", "risk_score": 0.89}, 0.90) == (
+    assert alert_outcome({"rule_id": "R2_VELOCITY", "risk_score": 0.89}, 0.90, 0.60) == (
         False, "PENDING")
 
 
-def test_late_data_never_blocks_even_with_a_high_score():
-    assert alert_outcome({"rule_id": "LATE_DATA", "risk_score": 0.99}, 0.90) == (
-        False, "LATE")
+def test_late_data_never_blocks_and_goes_to_review_even_with_a_high_score():
+    assert alert_outcome({"rule_id": "LATE_DATA", "risk_score": 0.99}, 0.90, 0.60) == (
+        False, "PENDING")
+
+
+def test_late_data_with_zero_risk_is_reviewed_not_pass():
+    assert alert_outcome({"rule_id": "LATE_DATA", "risk_score": 0.0}, 0.90, 0.60) == (
+        False, "PENDING")
+
+
+def test_low_score_below_review_risk_is_pass():
+    assert alert_outcome({"rule_id": "R2_VELOCITY", "risk_score": 0.59}, 0.90, 0.60) == (
+        False, "PASS")
+
+
+def test_score_at_review_risk_is_pending():
+    assert alert_outcome({"rule_id": "R2_VELOCITY", "risk_score": 0.60}, 0.90, 0.60) == (
+        False, "PENDING")
 
 
 def test_risk_at_threshold_blocks():
-    assert alert_outcome({"rule_id": "R1_SMALL_LARGE", "risk_score": 0.90}, 0.90) == (
+    assert alert_outcome({"rule_id": "R1_SMALL_LARGE", "risk_score": 0.90}, 0.90, 0.60) == (
+        True, "AUTO_BLOCKED")
+
+
+def test_auto_block_wins_over_misconfigured_review_risk():
+    assert alert_outcome({"rule_id": "R1_SMALL_LARGE", "risk_score": 0.95}, 0.90, 0.99) == (
         True, "AUTO_BLOCKED")
 
 

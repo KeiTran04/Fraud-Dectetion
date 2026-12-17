@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     fraud_reasons    TEXT[],
     transaction_time TIMESTAMPTZ NOT NULL,
     detection_ts     TIMESTAMPTZ NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'PENDING',  -- PENDING | AUTO_BLOCKED | LATE | FALSE_POSITIVE
+    status           TEXT NOT NULL DEFAULT 'PENDING',  -- PENDING | AUTO_BLOCKED | FALSE_POSITIVE (legacy LATE)
     decision         TEXT,
     analyst          TEXT,
     reviewed_at      TIMESTAMPTZ,

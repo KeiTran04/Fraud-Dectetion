@@ -16,12 +16,21 @@ ON CONFLICT (card_id) DO UPDATE
 """
 
 
-def alert_outcome(alert, auto_block_risk):
-    """(should_block, status) for one alert. Late data is audited, never blocks."""
-    late = alert["rule_id"] == RULE_LATE
-    blocking = not late and float(alert["risk_score"]) >= auto_block_risk
-    status = "LATE" if late else ("AUTO_BLOCKED" if blocking else "PENDING")
-    return blocking, status
+def alert_outcome(alert, auto_block_risk, review_risk):
+    """(should_block, status) for one alert.
+
+    Late data goes to manual review and never auto-blocks. Auto-block wins over
+    review so a misconfigured review_risk cannot suppress it. Scores below
+    review_risk are PASS and not stored (the raw txn is already in the lake).
+    """
+    if alert["rule_id"] == RULE_LATE:
+        return False, "PENDING"
+    risk = float(alert["risk_score"])
+    if risk >= auto_block_risk:
+        return True, "AUTO_BLOCKED"
+    if risk < review_risk:
+        return False, "PASS"
+    return False, "PENDING"
 
 
 def block_card(conn, card_id, alert_id):

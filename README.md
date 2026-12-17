@@ -19,7 +19,15 @@ docker compose logs -f flink          # đợi thấy "restoring from .../chk-N/
 | S3 API (SeaweedFS, không có console) | http://localhost:8333 |
 | Postgres | `localhost:5432` (`fraud`/`fraud`) |
 
-Kiểm tra toàn bộ (9 check thật, thoát code 1 nếu đỏ):
+Mọi endpoint trừ `/health` cần header `X-API-Key` (kể cả `/docs`, `/openapi.json`).
+Chưa có `.env` thì key mặc định của compose là `local-dev-key`; đổi bằng
+`BLOCKER_API_KEY` trong `.env` khi expose ra ngoài. Thiếu env trong code → 503 (fail closed).
+
+```bash
+curl -H "X-API-Key: local-dev-key" http://localhost:8000/alerts
+```
+
+Kiểm tra toàn bộ (12 check thật, thoát code 1 nếu đỏ):
 
 ```bash
 docker compose exec blocker python -m scripts.verify
@@ -43,12 +51,12 @@ jobs/
   events.py     parse + late-check thuần stdlib (test được, không cần Flink)
   checkpoints.py chọn checkpoint hoàn chỉnh mới nhất để restore (stdlib, có test riêng)
   lake_writer.py consumer → parquet trên S3 (đường không critical)
-blocker/main.py consumer (batch-commit, reconnect loop, `/health`, purge thread) + API vận hành
-blocker/logic.py quyết định chặn, SQL khoá thẻ, consume_batch, purge_old (stdlib thuần, test được)
+blocker/main.py consumer (batch-commit, reconnect loop, `/health`, purge thread), API key middleware + API vận hành
+blocker/logic.py quyết định chặn/review/PASS, SQL khoá thẻ, consume_batch, purge_old (stdlib thuần, test được)
 generator/    sinh 500 TPS, key=card_id, inject 2% fraud có nhãn, 5% late
   model.py    shape 19 field + balance theo thẻ (stdlib, test được)
 sql/          schema Postgres (alerts, cards_state, audit_log)
-scripts/      verify.py (9 check), audit.py (DuckDB)
+scripts/      verify.py (12 check), audit.py (DuckDB)
 grafana/      datasource + dashboard provisioning
 settings.py   toàn bộ config đọc từ env, một chỗ duy nhất
 common.py     4 thứ dùng chung: topics, consumer, producer, Postgres
@@ -56,6 +64,13 @@ common.py     4 thứ dùng chung: topics, consumer, producer, Postgres
 
 Quy ước: **logic không biết Flink, Flink không biết SQL, SQL không biết rule.**
 Muốn thêm rule R3 = thêm `rules/r3.py` + 2 dòng trong `Detector`. Không sửa gì khác.
+
+Chính sách alert ở blocker: risk ≥ `AUTO_BLOCK_RISK` (0.90) → `AUTO_BLOCKED`;
+`REVIEW_RISK` (0.60) ≤ risk < 0.90 → `PENDING` review; risk < 0.60 → `PASS`, **không ghi
+Postgres** (raw transaction đã nằm ở lake). Riêng `LATE_DATA` (risk 0.0) luôn `PENDING` để
+analyst review tay, không bao giờ auto-block. Rule hiện chỉ sinh risk ≥ 0.70 (R1 0.95,
+R2 0.70–0.89) nên nhánh PASS là phòng vệ cho rule/ngưỡng sau này; `verify.py` test bằng
+alert tổng hợp risk 0.59.
 
 ## Cố ý khác spec (và vì sao)
 
@@ -83,7 +98,8 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
 
 | Hạng mục | Kết quả |
 |---|---|
-| `scripts/verify.py` | **9/9 PASS** (gồm dedup + re-block thật) |
+| `scripts/verify.py` | **12/12 PASS** (gồm dedup + re-block, late review, PASS, API auth thật) |
+| `pytest` | **41 passed** |
 | generator | 530 tx/s (mục tiêu 500) |
 | R1 detection latency p95 | 2.2s (SLO1 < 8s); trước khi bật process mode là 9.6–28s |
 | R2 alert rate | 15–17 alert/s trên 5 phút, ổn định (limit 50) |
@@ -93,8 +109,11 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
 | lake parquet fresh | 18 file, file mới nhất 13s (SLO2 < 120s + flush) |
 | blocker lag | ~2600 alert/phút, alert mới nhất trễ ~6s (chủ yếu chờ checkpoint commit) |
 | topics | broker tắt auto-create; service one-shot `topics` tạo `transactions` + `fraud.alerts` 6 partition rồi thoát 0, Flink chỉ start sau đó |
-| blocker resilience | `docker compose stop kafka` → health vẫn 200 vì poll rỗng đều (xem giới hạn); `start kafka` → consumer gặp `CommitFailedError`, tự reconnect sau 5s, tiêu thụ tiếp, chạy lại `verify.py` **9/9 PASS** |
+| blocker resilience | `docker compose stop kafka` → health vẫn 200 vì poll rỗng đều (xem giới hạn); `start kafka` → consumer gặp `CommitFailedError`, tự reconnect sau 5s, tiêu thụ tiếp, chạy lại `verify.py` PASS (9/9 lúc đó) |
 | purge | chèn alert + audit row `created_at` 50h trước → `purge_old(conn, 24)` xoá đúng (1,1), alert thật không bị xoá |
+| late data | 2892/2892 alert `LATE_DATA` tạo trong 2 phút gần nhất ở trạng thái `PENDING`; alert late tổng hợp review qua API `decision=block` → `AUTO_BLOCKED`, thẻ `BLOCKED` |
+| PASS | alert tổng hợp risk 0.59 (R2) → 0 row `alerts`, 0 row `cards_state` |
+| API auth | `/health` 200; `/alerts`, `/docs`, POST `/cards/.../block` thiếu/sai key → 401; đúng key → 200; `BLOCKER_API_KEY=""` → 503 |
 
 Đo 2026-12-13 (trước thay đổi `CARDS`/nhãn/process mode), vẫn đúng phần lớn:
 
@@ -125,7 +144,7 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
   precision/recall: join `alerts.transaction_id` với parquet rồi so `is_fraud_label`
   (thêm query vào `scripts/audit.py`). Hiện chưa có query này.
 - Không có DLQ: record hỏng bị log và bỏ (generator luôn đúng schema).
-- Không có auth trên API, không Prometheus/kafka-exporter (Grafana chỉ đọc Postgres).
+- Không có Prometheus/kafka-exporter (Grafana chỉ đọc Postgres).
 - **Health endpoint chỉ đo sức sống của vòng poll**, không đo broker: khi Kafka chết,
   `consumer.poll()` vẫn trả rỗng mỗi giây nên `/health` còn 200 (thấy rõ qua
   `last_alert_at` đứng yên); thread chết hoặc poll treo > 30s mới 503. Consumer tự retry +

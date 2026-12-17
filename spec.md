@@ -236,7 +236,10 @@ Alert schema (`fraud.alerts`):
 > `topics` tạo topic đúng `PARTITIONS` và `ensure_topics` từ chối topic sai số partition;
 > blocker commit offset theo batch sau khi transaction Postgres commit, có `/health` và
 > vòng reconnect; `ALERT_RETENTION_HOURS` (mặc định 24, 0 = tắt) xoá `alerts`/`audit_log` cũ
-> mỗi 10 phút (index `created_at` trên hai bảng).
+> mỗi 10 phút (index `created_at` trên hai bảng). P1: `REVIEW_RISK` (mặc định 0.60) → risk
+> dưới ngưỡng là PASS không ghi Postgres; `LATE_DATA` luôn PENDING để review tay; API
+> blocker yêu cầu `X-API-Key` (`BLOCKER_API_KEY`, thiếu env → 503, sai/thiếu key → 401) cho
+> mọi endpoint trừ `/health`.
 
 Env chuẩn (để scale VM không đổi code):
 ```
@@ -247,6 +250,8 @@ CHECKPOINT_DIR=s3://fraud-checkpoints/flink
 WATERMARK_SEC=10
 MINIO_ENDPOINT=http://minio:9000
 POSTGRES_DSN=postgresql://fraud:fraud@postgres:5432/fraud
+REVIEW_RISK=0.60
+BLOCKER_API_KEY=local-dev-key
 ```
 
 Docker services C1: `kafka, flink-jobmanager, flink-taskmanager, postgres, minio (+mc init), grafana, prometheus, kafka-exporter, generator, blocker-service`. Không `trino, iceberg-rest, debezium, k8s` ở C1.
@@ -273,7 +278,7 @@ DLQ: producer là Flink `DeserializationSchema fail → sideOutput → DLQ sink 
 
 ---
 
-## 11. Validation (9 check trong `scripts/verify.py`)
+## 11. Validation (12 check trong `scripts/verify.py`)
 
 `python -m scripts.verify` chạy các check sau (đỏ → exit 1):
 
@@ -286,9 +291,12 @@ DLQ: producer là Flink `DeserializationSchema fail → sideOutput → DLQ sink 
 7. R2 alert rate < 50/s trong 5 phút (10k thẻ bắn ~166/s; 100k thẻ đo được ~15/s).
 8. Parquet trên lake có file mới < 180s.
 9. Review queue + `audit_log` ghi được.
+10. Late data vào review queue: alert `LATE_DATA` tươi gần nhất toàn bộ `PENDING`.
+11. PASS không lưu: alert tổng hợp risk < `REVIEW_RISK` không tạo `alerts`/`cards_state`.
+12. API auth: `/health` mở 200; `/alerts`, `/docs` thiếu/sai `X-API-Key` → 401, đúng key → 200.
 
 Test thủ công / chưa tự động hoá: Flink job `RUNNING` qua REST; live-injection R1 ≤10s;
-late 30s → `LATE_DATA`; kill-TM + restore; burst 2k 10 phút; retention 6h/10GB.
+late 30s → `LATE_DATA` PENDING (review tay); kill-TM + restore; burst 2k 10 phút; retention 6h/10GB.
 
 > Code dùng bảng `alerts` (dedup theo `alert_id`) thay cho `processed_alerts` của spec cũ,
 > và **không có `dead-letter`/DLQ** — record hỏng bị log rồi bỏ.
