@@ -87,7 +87,7 @@ def handle_alert(conn, alert, commit=True):
             status,
         ),
     ).fetchone()
-    if blocked and inserted:
+    if blocked:
         conn.execute(
             """INSERT INTO audit_log (alert_id, actor, action, note)
                VALUES (%s, 'blocker', 'BLOCK', %s)""",

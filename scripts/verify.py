@@ -165,8 +165,18 @@ def blocker_logic():
             "UPDATE cards_state SET status = 'ACTIVE', released_at = now() WHERE card_id = %s",
             (card,))
         conn.commit()
-        handle_alert(conn, a2)  # new fraud after an analyst unblock
+        handle_alert(conn, a1)  # redelivered old alert after an analyst unblock
         reblocked = conn.execute(
+            "SELECT status FROM cards_state WHERE card_id = %s", (card,)).fetchone()[0]
+        blocks = scalar(
+            "SELECT count(*) FROM audit_log WHERE alert_id = %s AND action = 'BLOCK'",
+            (a1["alert_id"],))
+        conn.execute(
+            "UPDATE cards_state SET status = 'ACTIVE', released_at = now() WHERE card_id = %s",
+            (card,))
+        conn.commit()
+        handle_alert(conn, a2)  # new fraud after an analyst unblock
+        reblocked2 = conn.execute(
             "SELECT status FROM cards_state WHERE card_id = %s", (card,)).fetchone()[0]
     finally:
         conn.rollback()
@@ -175,8 +185,17 @@ def blocker_logic():
         conn.execute("DELETE FROM audit_log WHERE alert_id LIKE %s", (f"verify-{suffix}%",))
         conn.commit()
         conn.close()
-    ok = rows == 1 and blocked == "BLOCKED" and reblocked == "BLOCKED"
-    return ok, f"dedup={rows} blocked={blocked} reblocked={reblocked}"
+    ok = (
+        rows == 1
+        and blocked == "BLOCKED"
+        and reblocked == "BLOCKED"
+        and blocks == 2
+        and reblocked2 == "BLOCKED"
+    )
+    return ok, (
+        f"dedup={rows} blocked={blocked} reblocked={reblocked} "
+        f"blocks={blocks} new={reblocked2}"
+    )
 
 
 def no_lost_blocks():
@@ -253,15 +272,14 @@ def review_table_works():
     if alert is None:
         return False, "no PENDING alert to review yet"
     with connect_db() as conn:
-        conn.execute("UPDATE alerts SET status = 'PENDING' WHERE alert_id = %s", (alert,))
-        conn.commit()
         row = conn.execute(
             "INSERT INTO audit_log (alert_id, actor, action, note) "
             "VALUES (%s, 'verify', 'PING', 'verify.py') RETURNING id",
             (alert,),
         ).fetchone()
+        conn.execute("DELETE FROM audit_log WHERE id = %s", (row[0],))
         conn.commit()
-    return row is not None, "audit_log accepts writes"
+    return row is not None, "audit_log accepts writes (test row removed)"
 
 
 def late_goes_to_review():

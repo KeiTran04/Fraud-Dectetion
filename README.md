@@ -1,9 +1,12 @@
 ﻿# Streaming fraud detection — POC
 
-Kafka → PyFlink (R1 small→large, R2 velocity) → Kafka alerts → blocker → Postgres/Grafana.
-Raw transactions also land as Parquet on S3 (SeaweedFS) for offline audit with DuckDB.
+Kafka 3 broker KRaft (rf=3) → PyFlink (R1 small→large, R2 velocity) → Kafka alerts
+→ blocker → Postgres/Grafana. Raw transactions cũng ghi Parquet lên S3 (SeaweedFS)
+để audit offline bằng DuckDB; Prometheus + kafka-exporter đẩy metric vào Grafana
+dashboard `ops`; checkpoint Flink nằm trên S3, state backend mặc định RocksDB.
 
-Thiết kế gốc: `spec.md`. File này giải thích **cách code được tổ chức** và **những chỗ code cố ý khác spec**.
+Thiết kế gốc: `spec.md`. File này giải thích **cách code được tổ chức** và **những chỗ
+code cố ý khác spec**.
 
 ## Chạy
 
@@ -14,10 +17,13 @@ docker compose logs -f flink          # đợi thấy "restoring from .../chk-N/
 
 | Thứ | Ở đâu |
 |---|---|
-| Grafana (dashboard tự nạp) | http://localhost:3000 |
+| Grafana (dashboard tự nạp: `fraud`, `ops`) | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
+| Flink REST + web UI | http://localhost:8081 |
 | Blocker API + `/docs` | http://localhost:8000/docs |
 | S3 API (SeaweedFS, không có console) | http://localhost:8333 |
 | Postgres | `localhost:5432` (`fraud`/`fraud`) |
+| kafka-exporter | http://localhost:9308/metrics |
 
 Mọi endpoint trừ `/health` cần header `X-API-Key` (kể cả `/docs`, `/openapi.json`).
 Chưa có `.env` thì key mặc định của compose là `local-dev-key`; đổi bằng
@@ -27,11 +33,25 @@ Chưa có `.env` thì key mặc định của compose là `local-dev-key`; đổ
 curl -H "X-API-Key: local-dev-key" http://localhost:8000/alerts
 ```
 
-Kiểm tra toàn bộ (12 check thật, thoát code 1 nếu đỏ):
+Kiểm tra toàn bộ (17 check thật, thoát code 1 nếu đỏ):
 
 ```bash
 docker compose exec blocker python -m scripts.verify
-docker compose exec blocker python -m scripts.audit   # DuckDB đối soát lake
+docker compose exec blocker python -m scripts.audit   # DuckDB đối soát lake, mặc định 2h
+```
+
+`scripts.audit` đọc `AUDIT_WINDOW_HOURS` (mặc định **2**), in coverage alert → lake,
+top card, volume theo merchant category, và precision / `txn_recall` / `incident_recall`
+theo rule; `LATE_DATA` bị loại khỏi metric detection và alert thiếu transaction được
+đếm ở cột `missing_txn` (không bị ẩn). Thoát 1 nếu 1000 alert mới nhất trong cửa sổ
+(đã quá grace 150s) thiếu transaction trong lake.
+
+Replay một file CSV/Parquet (cột tối thiểu `card_id`, `amount`, `transaction_time`;
+thiếu `transaction_id` thì sinh `replay_{run_id}_{seq:08d}` riêng mỗi lần chạy; sort
+theo `transaction_time` trước khi gửi):
+
+```bash
+docker compose exec blocker python -m scripts.replay_sample --source /tmp/sample.csv --speed 10
 ```
 
 Test logic rule, không cần Docker:
@@ -39,6 +59,9 @@ Test logic rule, không cần Docker:
 ```bash
 python -m pytest
 ```
+
+Trên host không có `duckdb`/`pyarrow` thì test audit/replay-arrow tự skip; trong
+container blocker chạy đủ 67 test.
 
 ## Cấu trúc
 
@@ -50,14 +73,20 @@ jobs/
   fraud_job.py  chỉ nối dây Flink: source → watermark → keyBy → Detector → sink EOS
   events.py     parse + late-check thuần stdlib (test được, không cần Flink)
   checkpoints.py chọn checkpoint hoàn chỉnh mới nhất để restore (stdlib, có test riêng)
-  lake_writer.py consumer → parquet trên S3 (đường không critical)
+  lake_writer.py consumer → parquet trên S3 (đường không critical, at-least-once)
 blocker/main.py consumer (batch-commit, reconnect loop, `/health`, purge thread), API key middleware + API vận hành
 blocker/logic.py quyết định chặn/review/PASS, SQL khoá thẻ, consume_batch, purge_old (stdlib thuần, test được)
-generator/    sinh 500 TPS, key=card_id, inject 2% fraud có nhãn, 5% late
+generator/    sinh 500 TPS, key=card_id, inject 2% lần sinh fraud (~7,5% giao dịch có nhãn), 5% late
   model.py    shape 19 field + balance theo thẻ (stdlib, test được)
+  generator.py nhiều worker process (`GENERATOR_WORKERS=0` → ceil(TPS/500)), mỗi worker sở hữu tập thẻ riêng
 sql/          schema Postgres (alerts, cards_state, audit_log)
-scripts/      verify.py (12 check), audit.py (DuckDB)
-grafana/      datasource + dashboard provisioning
+scripts/
+  verify.py    17 check thật
+  audit.py     DuckDB đối soát lake + precision/recall
+  replay_sample.py đọc CSV/Parquet, sort event time, nén timeline theo `--speed`
+  bootstrap.py one-shot tạo topic (đúng partitions/rf) + bucket S3 trước khi Flink chạy
+prometheus/   scrape Flink :9249 + kafka-exporter :9308
+grafana/      datasource + dashboard provisioning (`fraud` và `ops`)
 settings.py   toàn bộ config đọc từ env, một chỗ duy nhất
 common.py     4 thứ dùng chung: topics, consumer, producer, Postgres
 ```
@@ -70,7 +99,8 @@ Chính sách alert ở blocker: risk ≥ `AUTO_BLOCK_RISK` (0.90) → `AUTO_BLOC
 Postgres** (raw transaction đã nằm ở lake). Riêng `LATE_DATA` (risk 0.0) luôn `PENDING` để
 analyst review tay, không bao giờ auto-block. Rule hiện chỉ sinh risk ≥ 0.70 (R1 0.95,
 R2 0.70–0.89) nên nhánh PASS là phòng vệ cho rule/ngưỡng sau này; `verify.py` test bằng
-alert tổng hợp risk 0.59.
+alert tổng hợp risk 0.59. Mọi lần `block_card` thành công đều ghi audit `BLOCK`, kể cả
+re-block một alert đã có trong Postgres.
 
 ## Cố ý khác spec (và vì sao)
 
@@ -82,48 +112,48 @@ alert tổng hợp risk 0.59.
 | `tolerable-failed-checkpoints=0` (mặc định) | `3` | 1 lần S3 chậm không nên kill job đang chạy đúng |
 | Job2 = PyFlink Parquet sink | consumer Python + pyarrow | đường lake không cần EOS; bỏ được mớ jar S3/Parquet |
 | alert có `key=card_id` | alert không có Kafka key | PyFlink 1.18 chỉ nhận serializer phía Java; blocker idempotent theo `alert_id` nên thứ tự theo thẻ không cần |
-| event-time lấy từ field JSON | watermark theo **timestamp của Kafka record** (generator set `timestamp_ms`); rule chấm `ts_ms` parse từ `transaction_time` | PyFlink 1.18 bỏ qua Python timestamp assigner trong `from_source`; generator giữ 2 giá trị bằng nhau, replay tương lai phải set `timestamp_ms` khớp `transaction_time` |
+| event-time lấy từ field JSON | watermark theo **timestamp của Kafka record** (generator set `timestamp_ms`); rule chấm `ts_ms` parse từ `transaction_time` | PyFlink 1.18 bỏ qua Python timestamp assigner trong `from_source`; generator giữ 2 giá trị bằng nhau, replay phải set `timestamp_ms` khớp `transaction_time` |
 | `CARDS` 5k–10k để tính state | `CARDS=100000` | 500 TPS / 10k thẻ = 15 giao dịch/5 phút/thẻ → R2 (>5) bắn ~99.7% số thẻ, ~166 alert/s, ngập review queue. 100k thẻ ≈ 1.6 giao dịch/5 phút → R2 còn ~15 alert/s (3% TPS) |
-| chạy nhiều worker Python | `_python_worker_execution_mode=process` trong compose | PyFlink local mặc định bật loopback: mọi Python operator thành **thread trong 1 process, chung 1 GIL** → trần ~530 tx/s, 6 subtask cũng không nhanh hơn. Process mode cho 6 worker process thật |
+| chạy nhiều worker Python | `_python_worker_execution_mode=process` trong compose | PyFlink local mặc định bật loopback: mọi Python operator thành **thread trong 1 process, chung 1 GIL** → trần ~530 tx/s, 6 subtask cũng không nhanh hơn. Process mode cho 6 worker process thật; generator cũng tự chia nhiều process |
 | JM + TM riêng | 1 container MiniCluster | cùng code job, đổi sang session cluster khi cần > 1 máy |
 | MinIO cho lake | SeaweedFS (`chrislusf/seaweedfs`) sau cùng S3 API, cùng tên env `MINIO_*` | MinIO đã rút image community khỏi Docker Hub và trả 410 ở `dl.min.io`; SeaweedFS không cần container tạo bucket |
-| checkpoint `s3://fraud-checkpoints` | volume `file:///checkpoints` | s3 cần plugin `flink-s3-fs-hadoop`; bật khi đã có cluster thật |
+| checkpoint `s3://fraud-checkpoints/flink` | mặc định S3 + `flink-s3-fs-hadoop` + RocksDB (image cài sẵn jar) | state 100k thẻ ghi mỗi 3s; S3 bền ngoài container, RocksDB giảm heap; vẫn override `CHECKPOINT_DIR` sang đĩa local khi chạy host-only |
+| Kafka 1 broker | 3 broker KRaft, `REPLICATION_FACTOR=3`, `min.insync.replicas=2` | chịu mất 1 broker; topic do one-shot `topics` tạo với đúng rf, auto-create tắt |
+| observability/audit ngoài Grafana cũ | Flink Prometheus reporter + kafka-exporter + Grafana `ops`; `scripts.audit` tính precision/recall | có số đo vận hành và chất lượng rule thật |
 
 Thêm vào: `alerts` có `rule_id` + `transaction_time` nên đo p95 và đối soát được
 (spec thiếu, khiến query đối soát ở §4.2 không chạy được).
 
 ## Đã kiểm chứng trên máy này
 
-Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên Windows, 8 service `Up`:
+Chạy thật, không mock. Lần đo lại **2026-12-19**, Docker Desktop trên Windows,
+12 service `Up` + one-shot `topics` exit 0, 3 broker KRaft `rf=3`/`isr=3`:
 
 | Hạng mục | Kết quả |
 |---|---|
-| `scripts/verify.py` | **12/12 PASS** (gồm dedup + re-block, late review, PASS, API auth thật) |
-| `pytest` | **41 passed** |
-| generator | 530 tx/s (mục tiêu 500) |
-| R1 detection latency p95 | 2.2s (SLO1 < 8s); trước khi bật process mode là 9.6–28s |
-| R2 alert rate | 15–17 alert/s trên 5 phút, ổn định (limit 50) |
-| kafka topics | `transactions` + `fraud.alerts` đúng 6 partition |
-| blocker dedup + re-block | gửi trùng 2 lần → 1 row; unblock → alert mới khoá lại `BLOCKED` |
+| `scripts/verify.py` | **17/17 PASS** (gồm dedup + re-block, late review, PASS, API auth, REST/RUNNING, Prometheus, Kafka lag, checkpoint) |
+| `pytest` | **67 passed** trong container blocker (host: 62 passed + 5 skipped vì thiếu `duckdb`/`pyarrow`) |
+| generator | 527 tx/s (target 500) |
+| R1 detection latency p95 | 2.39s trên 276 alert R1 mới (SLO1 < 8s) |
+| R2 alert rate | 15.3 alert/s trên 5 phút (limit 50) |
+| kafka topics | `transactions` + `fraud.alerts` 6 partition, rf=3, isr=3, min.isr=2 |
+| blocker dedup + re-block | gửi trùng 2 lần → 1 row; unblock → redeliver alert cũ → `BLOCKED`, `blocks=2` audit; alert mới cũng `BLOCKED` |
 | no lost blocks | 0 |
-| lake parquet fresh | 18 file, file mới nhất 13s (SLO2 < 120s + flush) |
-| blocker lag | ~2600 alert/phút, alert mới nhất trễ ~6s (chủ yếu chờ checkpoint commit) |
-| topics | broker tắt auto-create; service one-shot `topics` tạo `transactions` + `fraud.alerts` 6 partition rồi thoát 0, Flink chỉ start sau đó |
-| blocker resilience | `docker compose stop kafka` → health vẫn 200 vì poll rỗng đều (xem giới hạn); `start kafka` → consumer gặp `CommitFailedError`, tự reconnect sau 5s, tiêu thụ tiếp, chạy lại `verify.py` PASS (9/9 lúc đó) |
-| purge | chèn alert + audit row `created_at` 50h trước → `purge_old(conn, 24)` xoá đúng (1,1), alert thật không bị xoá |
-| late data | 2892/2892 alert `LATE_DATA` tạo trong 2 phút gần nhất ở trạng thái `PENDING`; alert late tổng hợp review qua API `decision=block` → `AUTO_BLOCKED`, thẻ `BLOCKED` |
+| lake parquet fresh | 84 file, file mới nhất 18s (SLO2 < 120s + flush) |
+| review + audit | `audit_log` nhận write và dọn dòng test (`PING`) sau khi kiểm |
+| late data | 2937/2937 alert `LATE_DATA` gần nhất ở `PENDING` review |
 | PASS | alert tổng hợp risk 0.59 (R2) → 0 row `alerts`, 0 row `cards_state` |
-| API auth | `/health` 200; `/alerts`, `/docs`, POST `/cards/.../block` thiếu/sai key → 401; đúng key → 200; `BLOCKER_API_KEY=""` → 503 |
+| API auth | `/health` 200; thiếu/sai key → 401; đúng key → 200; `/docs` cũng cần key |
+| Flink REST + checkpoint | `fraud-job=RUNNING`; restore/checkpoint S3 `s3://fraud-checkpoints/flink/.../chk-1339/_metadata`, `lastCheckpointDuration=949ms` |
+| Prometheus + dashboard `ops` | targets `flink`/`kafka-exporter` up; 18 consumer group có `kafka_consumergroup_lag`; 7 panel `ops` có dữ liệu (TPS in/out, lag, checkpoint duration/size/completed-failed/id, alert rate Postgres) |
+| replay 2 lần cùng file | cùng CSV 5 dòng replay 2 lần → **10 row, 10 distinct** `transaction_id` trong lake (`replay_<run_id>_<seq>`) |
+| `scripts.audit` (2h) | exit 0; **1.12s**, **347.5MB max RSS**; 1.000/1.000 alert mới nhất có transaction trong lake (coverage 100%); cửa sổ có 1.116.920 row lake; 50.512 alert `LATE_DATA` bỏ khỏi metric |
+| audit precision/recall | R1: precision 100.0%, txn_recall 12.1%, incident_recall 49.6%; R2: 35.8% / 12.9% / 57.1%; ALL: 52.0% / 24.5% / 99.9%; `missing_txn` 41 (alert cũ lúc 03:00:15, báo đúng chứ không ẩn) |
 
-Đo 2026-12-13 (trước thay đổi `CARDS`/nhãn/process mode), vẫn đúng phần lớn:
-
-| Hạng mục | Kết quả |
-|---|---|
-| alert trùng `alert_id` | 0 |
-| auto-block mất thẻ | 0 |
-| lake ↔ alert | 1.000/1.000 alert cũ có transaction trong parquet (100%) |
-| lake freshness | flush 60s, file mới nhất 14–40s |
-| kill/restart Flink | tự restore checkpoint, alert chạy tiếp, 0 trùng, 0 mất block |
+Vẫn đúng từ các lần đo trước (không đổi code liên quan): alert trùng `alert_id` = 0;
+auto-block mất thẻ = 0; late alert review qua API `decision=block` → `AUTO_BLOCKED`,
+thẻ `BLOCKED`; purge xoá đúng alert/audit cũ; kill/restart Flink tự restore checkpoint
+hoàn chỉnh, chạy tiếp không trùng/không mất block.
 
 ## Giới hạn đã biết
 
@@ -133,18 +163,26 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
   ~15 lệnh/5 phút → R2 bắn gần như mọi khách (~166/s) và làm ngập review queue; khi đó tăng
   `R2_MAX_COUNT` hoặc giữ `CARDS` lớn. `verify.py` check "R2 alert rate sane" (<50 alert/s)
   canh đúng việc này. State 100k thẻ vẫn nhỏ về RAM nhưng checkpoint hashmap ghi 100k entry
-  mỗi 3s; demo dài nên `STATE_BACKEND=rocksdb`.
+  mỗi 3s; demo dài dùng `STATE_BACKEND=rocksdb`.
 - `shortcut:` R2 giữ timestamp trong list, không pre-aggregate như sliding window. Đủ cho
   ~2 event/thẻ/5 phút; nếu một thẻ có hàng nghìn event/cửa sổ thì đổi sang `MATCH_RECOGNIZE`.
-- Lake là at-least-once, không dedup: query phải `row_number() over (partition by transaction_id)`.
-- **Replay chưa làm:** spec §9 mô tả `replay_sample.py`, `--mode live|replay` và
-  multiprocessing; code hiện chỉ có generator live, đơn process. Chạy 2k TPS cần thêm worker.
-- **Đo chất lượng:** generator gắn `is_fraud_label` (1 = giao dịch lừa); job strip label
-  trước khi chấm nên rule không thấy nhãn; parquet trên lake vẫn giữ label. Muốn
-  precision/recall: join `alerts.transaction_id` với parquet rồi so `is_fraud_label`
-  (thêm query vào `scripts/audit.py`). Hiện chưa có query này.
+- Lake là at-least-once, không dedup: query phải dedup theo `transaction_id` (audit đang
+  gộp bằng `max` theo `transaction_id` trong cửa sổ).
+- **Replay:** `scripts/replay_sample.py` đọc CSV/Parquet, sort toàn bộ rows trong RAM
+  (`shortcut: --limit hoặc sort ngoài nếu file lớn hơn RAM`), chạy đơn process; không kèm
+  dataset mẫu. Generator live đã chia nhiều worker process tự động (`GENERATOR_WORKERS=0`
+  → ceil(TPS/500)); replay chưa có mode live và chưa đo trần 2k TPS.
+- **Đo chất lượng:** generator gắn `is_fraud_label` (1 = giao dịch lừa); `FRAUD_RATE=2%` là
+  tỷ lệ **lần sinh** fraud (R1 1% sinh 2 giao dịch, 1 gắn nhãn; R2 1% sinh 7 giao dịch đều
+  gắn nhãn) nên ~**7,5% giao dịch** có nhãn. Job strip label trước khi chấm nên rule không
+  thấy nhãn; parquet trên lake vẫn giữ label. `scripts/audit.py` join alert với lake để tính
+  precision, `txn_recall`, `incident_recall` trên cửa sổ 2h, bỏ `LATE_DATA`, grace 150s.
+  R2 `txn_recall` có trần cấu trúc ~1/7 (cả 7 giao dịch burst đều gắn nhãn nhưng rule bắn
+  1 alert ở giao dịch thứ 6); đọc `incident_recall` để biết có bắt được vụ hay không.
+  `missing_txn` là alert thật có transaction không nằm trong lake cửa sổ; coverage chỉ kiểm
+  1000 alert mới nhất. Memory audit chủ yếu do PyArrow/DuckDB quét lake (~1,1M dòng/2h),
+  không phải alert: đo được 347.5MB RSS, chưa đạt mục tiêu 200MB (thời gian 1.12s, đạt <30s).
 - Không có DLQ: record hỏng bị log và bỏ (generator luôn đúng schema).
-- Không có Prometheus/kafka-exporter (Grafana chỉ đọc Postgres).
 - **Health endpoint chỉ đo sức sống của vòng poll**, không đo broker: khi Kafka chết,
   `consumer.poll()` vẫn trả rỗng mỗi giây nên `/health` còn 200 (thấy rõ qua
   `last_alert_at` đứng yên); thread chết hoặc poll treo > 30s mới 503. Consumer tự retry +
@@ -164,17 +202,20 @@ Chạy thật, không mock. Lần đo lại **2026-12-17**, Docker Desktop trên
   hoặc `docker compose down -v` để xoá checkpoint cũ.
 - **Trần throughput:** ở mode loopback mặc định, trần là ~530 tx/s (1 core Python, GIL).
   `_python_worker_execution_mode=process` gỡ trần đó (6 worker process chạy song song);
-  chưa đo lại trần mới. Nếu backlog quá lớn (job chết lâu), thời gian đuổi kịp tỉ lệ với
-  backlog.
+  generator nhiều worker; chưa đo lại trần 2k TPS. Nếu backlog quá lớn (job chết lâu), thời
+  gian đuổi kịp tỉ lệ với backlog.
 
 ## Lên 2k TPS / lên VM
 
 Đổi env, không sửa code: `TPS`, `CARDS`, `PARTITIONS`, `FLINK_PARALLELISM` (nên bằng
-`PARTITIONS`), `CHECKPOINT_MS`, `STATE_BACKEND=rocksdb`, `CHECKPOINT_DIR=s3://...`.
-Lên nhiều broker thì phải sửa replication factor (C1 cố định `rf=1` trong
-`common.ensure_topics` và `docker-compose.yml`) — chưa đưa ra env.
+`PARTITIONS`), `REPLICATION_FACTOR`, `MIN_INSYNC_REPLICAS`, `CHECKPOINT_MS`,
+`STATE_BACKEND=rocksdb`, `CHECKPOINT_DIR=s3://...`, `GENERATOR_WORKERS`,
+`AUDIT_WINDOW_HOURS`, các biến `R1_*`/`R2_*`/`AUTO_BLOCK_RISK`. Service one-shot `topics`
+tạo topic đúng partitions/rf và bucket S3 trước khi Flink subscribe; compose mặc định đã là
+3 broker KRaft rf=3/isr=2. Khi đổi `PARTITIONS` hoặc `REPLICATION_FACTOR` trên volume cũ,
+xoá topic/volume trước (hoặc `docker compose down -v`) để bootstrap tạo lại.
 
-**Chưa kiểm chứng 2k TPS.** Trần loopback cũ ~530 tx/s; sau khi bật process mode chưa đo
-trần, nên 2k cần đo lại. Mỗi event vẫn phải pickle state sang Python nên nếu trần thấp,
-chuyển phần chấm điểm sang Java/Table API. Trước khi tin số đo ở môi trường mới:
-`verify.py` phải xanh và check #2 phải đạt `TPS`.
+**Chưa kiểm chứng 2k TPS.** Trần loopback cũ ~530 tx/s; sau khi bật process mode cho Flink
+và multi-worker cho generator chưa đo trần mới, nên 2k cần đo lại. Mỗi event vẫn phải
+pickle state sang Python nên nếu trần thấp, chuyển phần chấm điểm sang Java/Table API.
+Trước khi tin số đo ở môi trường mới: `verify.py` phải xanh và check #2 phải đạt `TPS`.

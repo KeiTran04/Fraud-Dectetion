@@ -18,7 +18,7 @@ class Config:
         self.replication_factor = int(os.getenv("REPLICATION_FACTOR", "1"))
         self.min_insync_replicas = int(os.getenv("MIN_INSYNC_REPLICAS", "1"))
         # How far back scripts.audit measures precision/recall.
-        self.audit_window_hours = int(os.getenv("AUDIT_WINDOW_HOURS", "24"))
+        self.audit_window_hours = int(os.getenv("AUDIT_WINDOW_HOURS", "2"))
         self.postgres_dsn = os.getenv(
             "POSTGRES_DSN", "postgresql://fraud:fraud@localhost:5432/fraud"
         )

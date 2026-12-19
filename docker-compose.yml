@@ -16,7 +16,7 @@ x-app-env: &app-env
   CHECKPOINT_DIR: ${CHECKPOINT_DIR:-s3://fraud-checkpoints/flink}
   FLINK_REST_URL: http://flink:${REST_PORT:-8081}
   PROMETHEUS_URL: http://prometheus:9090
-  AUDIT_WINDOW_HOURS: ${AUDIT_WINDOW_HOURS:-24}
+  AUDIT_WINDOW_HOURS: ${AUDIT_WINDOW_HOURS:-2}
   WATERMARK_SEC: ${WATERMARK_SEC:-10}
   STATE_TTL_HOURS: ${STATE_TTL_HOURS:-24}
   # rules (read by Flink) + blocker auto-block threshold: one place so .env applies
