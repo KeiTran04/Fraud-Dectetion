@@ -23,6 +23,7 @@ transactions carry `is_fraud_label=1`.
 from datetime import datetime, timedelta, timezone
 
 from jobs.duckdb_utils import sql_str
+from jobs.lake_lock import lake_lock
 from settings import cfg
 
 ALERT_GRACE_S = 150
@@ -224,53 +225,54 @@ def main():
             )
 
             pattern = f"s3://{cfg.lake_bucket}/{cfg.lake_prefix}/**/*.parquet"
-            con.execute(lake_view_sql(pattern, window_start, end))
-            load_txns(con, window_start, end, scoped=True)
+            with lake_lock():
+                con.execute(lake_view_sql(pattern, window_start, end))
+                load_txns(con, window_start, end, scoped=True)
 
-            total, coverage = con.execute(
-                """SELECT (SELECT count(*) FROM alert_txns),
-                          (SELECT count(*) FROM alert_txns a
-                           WHERE EXISTS (SELECT 1 FROM txns t
-                                         WHERE t.transaction_id = a.transaction_id))"""
-            ).fetchone()
-            lake_rows = con.execute(
-                "SELECT count(*) FROM lake_raw"
-            ).fetchone()[0]
+                total, coverage = con.execute(
+                    """SELECT (SELECT count(*) FROM alert_txns),
+                              (SELECT count(*) FROM alert_txns a
+                               WHERE EXISTS (SELECT 1 FROM txns t
+                                             WHERE t.transaction_id = a.transaction_id))"""
+                ).fetchone()
+                lake_rows = con.execute(
+                    "SELECT count(*) FROM lake_raw"
+                ).fetchone()[0]
 
-            print(f"lake rows (window)    : {lake_rows:,}")
-            print(f"lake unique txns      : {con.execute('SELECT count(*) FROM txns').fetchone()[0]:,}"
-                  f" in audit window ({cfg.audit_window_hours}h, older than 150s)")
-            print(f"alerts checked        : {total:,} (in window, older than 2.5 min)")
-            print(f"alerts found in lake  : {coverage:,}" + (
-                f"  ({100 * coverage / total:.1f}% coverage)" if total else ""))
+                print(f"lake rows (window)    : {lake_rows:,}")
+                print(f"lake unique txns      : {con.execute('SELECT count(*) FROM txns').fetchone()[0]:,}"
+                      f" in audit window ({cfg.audit_window_hours}h, older than 150s)")
+                print(f"alerts checked        : {total:,} (in window, older than 2.5 min)")
+                print(f"alerts found in lake  : {coverage:,}" + (
+                    f"  ({100 * coverage / total:.1f}% coverage)" if total else ""))
 
-            show("top cards by transaction count (window)",
-                 con.execute("SELECT card_id, count(*) c, sum(amount) total FROM lake_raw "
-                             "GROUP BY 1 ORDER BY c DESC LIMIT 5").fetchall(),
-                 ["card_id", "count", "amount"])
-            show("volume by merchant_category (window)",
-                 con.execute("SELECT merchant_category, count(*) c, avg(amount)::BIGINT avg_amount "
-                             "FROM lake_raw GROUP BY 1 ORDER BY c DESC").fetchall(),
-                 ["category", "count", "avg_amount"])
+                show("top cards by transaction count (window)",
+                     con.execute("SELECT card_id, count(*) c, sum(amount) total FROM lake_raw "
+                                 "GROUP BY 1 ORDER BY c DESC LIMIT 5").fetchall(),
+                     ["card_id", "count", "amount"])
+                show("volume by merchant_category (window)",
+                     con.execute("SELECT merchant_category, count(*) c, avg(amount)::BIGINT avg_amount "
+                                 "FROM lake_raw GROUP BY 1 ORDER BY c DESC").fetchall(),
+                     ["category", "count", "avg_amount"])
 
-            quality = quality_metrics(con)
-            show(f"detection quality (last {cfg.audit_window_hours}h, LATE_DATA excluded; "
-                 f"{late_total:,} late alerts skipped)",
-                 [
-                     (
-                         m["rule_id"], m["matched_alerts"], m["missing_txn"], m["tp_alerts"],
-                         f"{m['precision']:.1f}%", m["fraud_txns_hit"], m["fraud_txns"],
-                         f"{m['txn_recall']:.1f}%", m["incidents_hit"],
-                         m["fraud_incidents"], f"{m['incident_recall']:.1f}%",
-                     )
-                     for m in quality
-                 ],
-                 QUALITY_HEADERS)
+                quality = quality_metrics(con)
+                show(f"detection quality (last {cfg.audit_window_hours}h, LATE_DATA excluded; "
+                     f"{late_total:,} late alerts skipped)",
+                     [
+                         (
+                             m["rule_id"], m["matched_alerts"], m["missing_txn"], m["tp_alerts"],
+                             f"{m['precision']:.1f}%", m["fraud_txns_hit"], m["fraud_txns"],
+                             f"{m['txn_recall']:.1f}%", m["incidents_hit"],
+                             m["fraud_incidents"], f"{m['incident_recall']:.1f}%",
+                         )
+                         for m in quality
+                     ],
+                     QUALITY_HEADERS)
 
-            if total and coverage < total:
-                print(f"\nWARN: {total - coverage} alerts reference transactions missing from the lake")
-                return 1
-            return 0
+                if total and coverage < total:
+                    print(f"\nWARN: {total - coverage} alerts reference transactions missing from the lake")
+                    return 1
+                return 0
         finally:
             con.close()
 

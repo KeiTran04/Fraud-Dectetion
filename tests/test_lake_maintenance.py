@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +76,48 @@ def test_compact_groups_skips_recent_and_single_files():
     groups = compact_groups(files, "transactions", now, min_age_sec=120)
     assert list(groups) == [("2026-12-19", 3)]
     assert [i.path.rsplit("/", 1)[-1] for i in groups[("2026-12-19", 3)]] == ["a.parquet", "b.parquet"]
+
+
+def test_compact_groups_includes_old_compacted_files():
+    now = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+    old = now - timedelta(minutes=10)
+    files = [
+        SimpleNamespace(path="b/transactions/dt=2026-12-19/hour=03/part-compacted-a.parquet", mtime=old, size=1),
+        SimpleNamespace(path="b/transactions/dt=2026-12-19/hour=03/part-new.parquet", mtime=old, size=1),
+    ]
+    groups = compact_groups(files, "transactions", now, min_age_sec=120)
+    assert [i.path.rsplit("/", 1)[-1] for i in groups[("2026-12-19", 3)]] == [
+        "part-compacted-a.parquet",
+        "part-new.parquet",
+    ]
+
+
+def test_compact_candidates_skips_full_compacted_files(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pafs = pytest.importorskip("pyarrow.fs")
+    fs = pafs.LocalFileSystem()
+    root = tmp_path / "bucket" / "transactions" / "dt=2026-12-19" / "hour=03"
+    root.mkdir(parents=True)
+    schema = pa.schema([("transaction_id", pa.string())])
+
+    def write(name, rows):
+        path = root / name
+        pq.write_table(
+            pa.table({"transaction_id": [f"t{i}" for i in range(rows)]}, schema=schema),
+            path,
+        )
+        return SimpleNamespace(path=str(path))
+
+    full = write("part-compacted-full.parquet", 3)
+    small = write("part-compacted-small.parquet", 1)
+    raw = write("part-raw.parquet", 2)
+
+    kept = lake_maintenance.compact_candidates(fs, [full, small, raw], target_rows=3)
+    assert [i.path.rsplit("/", 1)[-1] for i in kept] == [
+        "part-compacted-small.parquet",
+        "part-raw.parquet",
+    ]
 
 
 def test_retention_files_selects_only_expired_partitions():
@@ -215,6 +258,7 @@ def test_run_once_summarizes_expired_partition_before_retention_deletes_it(
     monkeypatch.setattr(lake_maintenance, "write_summary", fake_write_summary)
     monkeypatch.setattr(lake_maintenance, "_summary_current", lambda *a, **k: False)
     monkeypatch.setattr(lake_maintenance, "configure_duckdb", lambda *a, **k: None)
+    monkeypatch.setattr(lake_maintenance, "lake_lock", lambda: nullcontext(), raising=False)
     monkeypatch.setattr(
         lake_maintenance,
         "collect_storage_stats",
@@ -237,3 +281,55 @@ def test_run_once_summarizes_expired_partition_before_retention_deletes_it(
     ]
     assert result["retention_deleted_files"] == 1
     assert result["status"] == "ok"
+
+
+def test_cleanup_lake_tmp_deletes_only_old_objects(tmp_path):
+    pafs = pytest.importorskip("pyarrow.fs")
+    import os
+
+    fs = pafs.LocalFileSystem()
+    tmp_root = tmp_path / "bucket" / ".lake-tmp"
+    tmp_root.mkdir(parents=True)
+    old = tmp_root / "old.parquet"
+    recent = tmp_root / "recent.parquet"
+    old.write_bytes(b"old")
+    recent.write_bytes(b"recent")
+    now = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(seconds=600)).timestamp()
+    recent_ts = (now - timedelta(seconds=30)).timestamp()
+    os.utime(old, (old_ts, old_ts))
+    os.utime(recent, (recent_ts, recent_ts))
+
+    removed = lake_maintenance.cleanup_lake_tmp(fs, str(tmp_root), now, 120)
+
+    assert removed == 1
+    assert not old.exists()
+    assert recent.exists()
+
+
+def test_run_once_failure_records_null_snapshot(monkeypatch):
+    pytest.importorskip("duckdb")
+    now = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
+    captured = []
+
+    def boom(fs, base):
+        raise OSError("s3 down")
+
+    monkeypatch.setattr(lake_maintenance, "lake_lock", lambda: nullcontext(), raising=False)
+    monkeypatch.setattr(lake_maintenance, "list_parquet", boom)
+    monkeypatch.setattr(lake_maintenance, "record_stats", lambda row: captured.append(row))
+
+    with pytest.raises(OSError, match="s3 down"):
+        lake_maintenance.run_once(fs=object(), now=now, record=True)
+
+    assert captured and captured[0]["status"] == "error"
+    for field in (
+        "raw_bytes",
+        "raw_files",
+        "small_files",
+        "summary_files",
+        "summary_bytes",
+        "oldest_partition",
+        "newest_file_age_sec",
+    ):
+        assert captured[0][field] is None

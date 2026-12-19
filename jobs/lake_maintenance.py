@@ -11,9 +11,9 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
 from jobs.duckdb_utils import configure_duckdb, sql_str
+from jobs.lake_lock import lake_lock
 from settings import cfg
 
 log = logging.getLogger("lake-maintenance")
@@ -59,14 +59,26 @@ def compact_groups(files, lake_prefix, now, min_age_sec, min_files=2):
         part = partition_from_path(info.path, lake_prefix)
         if part is None or info.mtime > cutoff:
             continue
-        if info.path.rsplit("/", 1)[-1].startswith("part-compacted-"):
-            continue
         groups[part].append(info)
     return {
         part: sorted(items, key=lambda i: i.path)
         for part, items in sorted(groups.items())
         if len(items) >= min_files
     }
+
+
+def compact_candidates(fs, infos, target_rows):
+    """Drop compacted files already at target rows so a full file is not rewritten."""
+    import pyarrow.parquet as pq
+
+    kept = []
+    for info in infos:
+        if info.path.rsplit("/", 1)[-1].startswith("part-compacted-"):
+            with fs.open_input_file(info.path) as f:
+                if pq.ParquetFile(f).metadata.num_rows >= target_rows:
+                    continue
+        kept.append(info)
+    return kept
 
 
 def retention_files(files, lake_prefix, now, retention_hours):
@@ -180,6 +192,24 @@ def list_parquet(fs, base):
     except FileNotFoundError:
         return []
     return [i for i in infos if i.is_file and i.path.endswith(".parquet")]
+
+
+def cleanup_lake_tmp(fs, tmp_root, now, min_age_sec):
+    cutoff = now - timedelta(seconds=min_age_sec)
+    try:
+        infos = list_parquet(fs, tmp_root)
+    except OSError:
+        return 0
+    removed = 0
+    for info in infos:
+        if info.mtime is None or info.mtime > cutoff:
+            continue
+        try:
+            fs.delete_file(info.path)
+            removed += 1
+        except Exception:
+            log.warning("failed to delete orphan tmp %s", info.path, exc_info=True)
+    return removed
 
 
 def collect_storage_stats(
@@ -356,11 +386,11 @@ def run_once(fs=None, now=None, record=True):
     started = time.time()
     result = {
         "duration_ms": None,
-        "raw_bytes": 0,
-        "raw_files": 0,
-        "small_files": 0,
-        "summary_files": 0,
-        "summary_bytes": 0,
+        "raw_bytes": None,
+        "raw_files": None,
+        "small_files": None,
+        "summary_files": None,
+        "summary_bytes": None,
         "oldest_partition": None,
         "newest_file_age_sec": None,
         "partitions_compacted": 0,
@@ -383,88 +413,113 @@ def run_once(fs=None, now=None, record=True):
         now = now or datetime.now(timezone.utc)
         raw_base = f"{cfg.lake_bucket}/{cfg.lake_prefix}"
         summary_base = f"{cfg.lake_bucket}/{cfg.lake_summary_prefix}"
-
-        raw_files = list_parquet(fs, raw_base)
-        expired = retention_files(
-            raw_files, cfg.lake_prefix, now, cfg.lake_retention_hours
-        )
-        expired_paths = {info.path for info in expired}
-        live_files = [info for info in raw_files if info.path not in expired_paths]
-
-        groups = compact_groups(
-            live_files,
-            cfg.lake_prefix,
-            now,
-            cfg.lake_compact_min_age_sec,
-        )
         tmp_root = f"{cfg.lake_bucket}/.lake-tmp"
-        for part, infos in groups.items():
-            paths = [i.path for i in infos]
-            outputs, rows = compact_files(
-                fs, paths, cfg.lake_compact_target_rows, tmp_root
+
+        with lake_lock():
+            removed_tmp = cleanup_lake_tmp(
+                fs, tmp_root, now, cfg.lake_compact_min_age_sec
             )
-            result["partitions_compacted"] += 1
-            result["files_before"] += len(paths)
-            result["files_after"] += len(outputs)
-            result["rows_compacted"] += rows
-            log.info(
-                "compacted %s dt=%s hour=%02d: %d files -> %d files (%d rows)",
-                cfg.lake_prefix, part[0], part[1], len(paths), len(outputs), rows,
-            )
-        if groups:
+            if removed_tmp:
+                log.info("removed %d orphan tmp files", removed_tmp)
+
             raw_files = list_parquet(fs, raw_base)
+            expired = retention_files(
+                raw_files, cfg.lake_prefix, now, cfg.lake_retention_hours
+            )
+            expired_paths = {info.path for info in expired}
+            live_files = [info for info in raw_files if info.path not in expired_paths]
 
-        raw_groups = defaultdict(list)
-        for info in raw_files:
-            part = partition_from_path(info.path, cfg.lake_prefix)
-            if part is not None:
-                raw_groups[part].append(info)
-        closed_before = now - timedelta(seconds=cfg.lake_summary_grace_sec)
-        due = [
-            (part, infos)
-            for part, infos in sorted(raw_groups.items())
-            if partition_start(*part) + timedelta(hours=1) <= closed_before
-        ]
-        if due:
-            with tempfile.TemporaryDirectory(prefix="lake-maint-") as tmpdir:
-                con = duckdb.connect()
-                try:
-                    configure_duckdb(
-                        con,
-                        cfg.minio_endpoint,
-                        cfg.minio_access_key,
-                        cfg.minio_secret_key,
-                        memory_limit="128MB",
-                        temp_directory=tmpdir,
-                    )
-                    for part, infos in due:
-                        out_path = summary_object_path(*part)
-                        if _summary_current(fs, out_path, infos):
-                            continue
-                        write_summary(fs, con, *part)
-                        result["summary_built"] += 1
-                finally:
-                    con.close()
+            groups = compact_groups(
+                live_files,
+                cfg.lake_prefix,
+                now,
+                cfg.lake_compact_min_age_sec,
+            )
+            for part in list(groups):
+                candidates = compact_candidates(
+                    fs, groups[part], cfg.lake_compact_target_rows
+                )
+                if len(candidates) < 2:
+                    del groups[part]
+                else:
+                    groups[part] = candidates
+            for part, infos in groups.items():
+                paths = [i.path for i in infos]
+                outputs, rows = compact_files(
+                    fs, paths, cfg.lake_compact_target_rows, tmp_root
+                )
+                result["partitions_compacted"] += 1
+                result["files_before"] += len(paths)
+                result["files_after"] += len(outputs)
+                result["rows_compacted"] += rows
+                log.info(
+                    "compacted %s dt=%s hour=%02d: %d files -> %d files (%d rows)",
+                    cfg.lake_prefix, part[0], part[1], len(paths), len(outputs), rows,
+                )
+            if groups:
+                raw_files = list_parquet(fs, raw_base)
 
-        for info in expired:
-            fs.delete_file(info.path)
-        result["retention_deleted_files"] = len(expired)
-        result["retention_deleted_bytes"] = sum(i.size for i in expired)
+            raw_groups = defaultdict(list)
+            for info in raw_files:
+                part = partition_from_path(info.path, cfg.lake_prefix)
+                if part is not None:
+                    raw_groups[part].append(info)
+            closed_before = now - timedelta(seconds=cfg.lake_summary_grace_sec)
+            due = [
+                (part, infos)
+                for part, infos in sorted(raw_groups.items())
+                if partition_start(*part) + timedelta(hours=1) <= closed_before
+            ]
+            if due:
+                with tempfile.TemporaryDirectory(prefix="lake-maint-") as tmpdir:
+                    con = duckdb.connect()
+                    try:
+                        configure_duckdb(
+                            con,
+                            cfg.minio_endpoint,
+                            cfg.minio_access_key,
+                            cfg.minio_secret_key,
+                            memory_limit="128MB",
+                            temp_directory=tmpdir,
+                        )
+                        for part, infos in due:
+                            out_path = summary_object_path(*part)
+                            if _summary_current(fs, out_path, infos):
+                                continue
+                            write_summary(fs, con, *part)
+                            result["summary_built"] += 1
+                    finally:
+                        con.close()
 
-        snapshot = collect_storage_stats(
-            fs,
-            raw_base,
-            summary_base,
-            cfg.lake_prefix,
-            now,
-            cfg.lake_small_file_mb * 1024 * 1024,
-        )
+            for info in expired:
+                fs.delete_file(info.path)
+            result["retention_deleted_files"] = len(expired)
+            result["retention_deleted_bytes"] = sum(i.size for i in expired)
+
+            snapshot = collect_storage_stats(
+                fs,
+                raw_base,
+                summary_base,
+                cfg.lake_prefix,
+                now,
+                cfg.lake_small_file_mb * 1024 * 1024,
+            )
         result.update(snapshot)
         result["status"] = "ok"
     except Exception as e:
         log.exception("lake maintenance failed")
         result["status"] = "error"
         result["error"] = f"{type(e).__name__}: {e}"
+        for field in (
+            "raw_bytes",
+            "raw_files",
+            "small_files",
+            "summary_files",
+            "summary_bytes",
+            "oldest_partition",
+            "newest_file_age_sec",
+        ):
+            result[field] = None
         result["duration_ms"] = int((time.time() - started) * 1000)
         if record:
             try:

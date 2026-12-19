@@ -65,7 +65,7 @@ python -m pytest
 ```
 
 Trên host không có `duckdb`/`pyarrow` thì test audit/replay-arrow tự skip; trong
-container blocker chạy đủ 77 test.
+container blocker chạy đủ 84 test.
 
 ## Cấu trúc
 
@@ -112,24 +112,27 @@ re-block một alert đã có trong Postgres.
 
 `lake-maintenance` chạy mỗi `LAKE_MAINTENANCE_INTERVAL_SEC` (mặc định 60s), một vòng:
 
-1. **Retention raw:** xoá file trong partition có cuối giờ <= `now - LAKE_RETENTION_HOURS`
-   (mặc định 48, `0` = tắt). Summary giữ lại.
-2. **Compaction:** gom file cũ hơn `LAKE_COMPACT_MIN_AGE_SEC` (120s), bỏ qua file
-   `part-compacted-*` và file mới, theo từng partition; ghi file tạm ở `.lake-tmp` rồi
-   move vào partition, xoá file nguồn; target `LAKE_COMPACT_TARGET_ROWS` (500k row/file).
-3. **Summary giờ:** với giờ đã đóng quá `LAKE_SUMMARY_GRACE_SEC` (300s), tính tổng + theo
+1. **Dọn tmp + compaction:** xoá object `.lake-tmp` cũ hơn `LAKE_COMPACT_MIN_AGE_SEC`;
+   gom file cũ hơn ngưỡng theo từng partition, gồm cả `part-compacted-*` chưa đủ
+   `LAKE_COMPACT_TARGET_ROWS` (file compacted đã đủ target được giữ nguyên để không ghi
+   lại vô hạn); ghi file tạm ở `.lake-tmp`, move vào partition rồi xoá file nguồn.
+2. **Summary giờ:** với giờ đã đóng quá `LAKE_SUMMARY_GRACE_SEC` (300s), tính tổng + theo
    `merchant_category` (`row_count`, `distinct_txns`, `fraud_rows`, `amount_sum`,
    `card_count`, min/max `ingested_at`) ghi
    `s3://fraud-warehouse/audit_summary/dt=.../hour=.../summary.parquet`. Không rebuild nếu
    summary đã mới hơn raw.
+3. **Retention raw:** chỉ sau khi summary giờ thành công mới xoá file trong partition có
+   cuối giờ <= `now - LAKE_RETENTION_HOURS` (mặc định 48, `0` = tắt). Summary được giữ lại;
+   lỗi summary thì chu kỳ đó không xoá raw.
 4. **Monitoring:** ghi `lake_storage_stats` vào Postgres (raw bytes/files, small files,
    summary files, partition cũ nhất, số compaction/summary/retention, duration, status,
-   error); Grafana `ops` có 3 panel đọc bảng này.
+   error); Grafana `ops` có 3 panel đọc bảng này (panel storage/files chỉ vẽ row `status='ok'`).
 
 `scripts.audit` vẫn đọc raw compacted để giữ đúng rolling window và precision/recall
 theo transaction; summary hiện là pre-aggregate cho monitoring/đối soát, chưa thay raw.
-`lake_storage_stats` mặc định định kỳ 60s; lỗi S3 ghi row `status=error` rồi vòng sau tự
-thử lại (các cột số có thể là 0 khi lỗi trước khi kịp snapshot).
+Audit và maintenance dùng chung Postgres advisory lock khi đọc/ghi raw lake để không chạy
+trùng lúc compaction. `lake_storage_stats` mặc định định kỳ 60s; lỗi S3 ghi row
+`status=error` với các cột snapshot để `NULL` (không giả số 0) rồi vòng sau tự thử lại.
 
 ## Cố ý khác spec (và vì sao)
 
@@ -161,7 +164,7 @@ Chạy thật, không mock. Lần đo lại **2026-12-19**, Docker Desktop trên
 | Hạng mục | Kết quả |
 |---|---|
 | `scripts/verify.py` | **18/18 PASS** (gồm dedup + re-block, late review, PASS, API auth, REST/RUNNING, Prometheus, Kafka lag, checkpoint, lake maintenance stats fresh) |
-| `pytest` | **77 passed** trong container blocker (host: pure tests chạy, test cần DuckDB/PyArrow skip) |
+| `pytest` | **84 passed** trong container blocker (host: pure tests chạy, test cần DuckDB/PyArrow skip) |
 | generator | 538 tx/s (target 500) |
 | R1 detection latency p95 | 2.57s trên 138 alert R1 mới (SLO1 < 8s) |
 | R2 alert rate | 5.3 alert/s trên 5 phút (limit 50) |
@@ -204,17 +207,20 @@ hoàn chỉnh, chạy tiếp không trùng/không mất block.
   gộp bằng `max` theo `transaction_id` trong cửa sổ).
 - **Compaction** ghi file mới vào `.lake-tmp`, move vào partition rồi mới xoá file nguồn.
   Crash giữa move và xoá có thể để lại row trùng ở cả file mới lẫn file nguồn (cùng bản
-  chất at-least-once của lake; audit đã dedup theo `transaction_id`). Compaction chỉ đụng
-  file cũ hơn `LAKE_COMPACT_MIN_AGE_SEC`, không đụng file `part-compacted-*` nên không
-  lặp vô hạn; retention xoá cả file compacted khi hết hạn.
+  chất at-least-once của lake; audit đã dedup theo `transaction_id`). Object `.lake-tmp`
+  mồ côi cũ hơn `LAKE_COMPACT_MIN_AGE_SEC` được dọn đầu chu kỳ sau. Compaction chỉ đụng
+  file cũ hơn `LAKE_COMPACT_MIN_AGE_SEC`, gom cả `part-compacted-*` chưa đủ target rows;
+  file compacted đã đủ `LAKE_COMPACT_TARGET_ROWS` được giữ nguyên nên không ghi lại vô hạn;
+  retention xoá cả file compacted khi hết hạn. Audit và maintenance dùng chung Postgres
+  advisory lock nên audit không đọc trúng lúc compaction đang move/xoá.
 - **Summary** chỉ có tổng + theo `merchant_category`, chỉ dựng cho giờ đã đóng quá grace;
   không đủ chi tiết để thay audit (cần transaction/card/thời gian cho precision/recall).
   Audit vẫn quét raw compacted. Summary giữ lại sau khi retention xoá raw.
 - **Retention** mặc định giữ raw 48h; nếu cần chi tiết quá 48h phải tăng
   `LAKE_RETENTION_HOURS`. Trong một chu kỳ, summary cho giờ đã đóng được dựng **trước** khi
   xoá raw hết hạn; file hết hạn không bị compaction; nếu dựng summary lỗi thì chu kỳ đó
-  không xoá raw. `lake_storage_stats` row lỗi trước snapshot có thể mang số 0; đọc kèm cột
-  `status`/`error`.
+  không xoá raw. `lake_storage_stats` row lỗi trước snapshot để các cột số `NULL`; đọc
+  kèm cột `status`/`error`.
 - **Replay:** `scripts/replay_sample.py` đọc CSV/Parquet, sort toàn bộ rows trong RAM
   (`shortcut: --limit hoặc sort ngoài nếu file lớn hơn RAM`), chạy đơn process; không kèm
   dataset mẫu. Generator live đã chia nhiều worker process tự động (`GENERATOR_WORKERS=0`

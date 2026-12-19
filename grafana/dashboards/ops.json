@@ -144,7 +144,7 @@
           "format": "time_series",
           "rawQuery": true,
           "refId": "A",
-          "rawSql": "SELECT recorded_at AS time, raw_bytes AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) ORDER BY 1"
+          "rawSql": "SELECT recorded_at AS time, raw_bytes AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) AND status = 'ok' ORDER BY 1"
         }
       ]
     },
@@ -162,7 +162,7 @@
           "format": "time_series",
           "rawQuery": true,
           "refId": "A",
-          "rawSql": "SELECT recorded_at AS time, 'raw_files' AS metric, raw_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) UNION ALL SELECT recorded_at AS time, 'small_files' AS metric, small_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) ORDER BY 1"
+          "rawSql": "SELECT recorded_at AS time, 'raw_files' AS metric, raw_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) AND status = 'ok' UNION ALL SELECT recorded_at AS time, 'small_files' AS metric, small_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) AND status = 'ok' ORDER BY 1"
         }
       ]
     },
