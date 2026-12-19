@@ -158,6 +158,9 @@ services:
       ALERT_RETENTION_HOURS: ${ALERT_RETENTION_HOURS:-24}
       REVIEW_RISK: ${REVIEW_RISK:-0.60}
       BLOCKER_API_KEY: ${BLOCKER_API_KEY:-local-dev-key}
+      AUDIT_MEMORY_LIMIT: ${AUDIT_MEMORY_LIMIT:-128MB}
+    mem_limit: ${BLOCKER_MEM_LIMIT:-512m}
+    mem_reservation: ${BLOCKER_MEM_RESERVATION:-256m}
     ports:
       - "8000:8000"
     depends_on:
@@ -211,6 +214,21 @@ services:
         condition: service_started
       topics:
         condition: service_completed_successfully
+
+  lake-maintenance:
+    build: .
+    restart: unless-stopped
+    command: python -m jobs.lake_maintenance
+    environment:
+      <<: *app-env
+      LAKE_RETENTION_HOURS: ${LAKE_RETENTION_HOURS:-48}
+      LAKE_COMPACT_MIN_AGE_SEC: ${LAKE_COMPACT_MIN_AGE_SEC:-120}
+      LAKE_COMPACT_TARGET_ROWS: ${LAKE_COMPACT_TARGET_ROWS:-500000}
+      LAKE_MAINTENANCE_INTERVAL_SEC: ${LAKE_MAINTENANCE_INTERVAL_SEC:-60}
+      LAKE_SUMMARY_PREFIX: ${LAKE_SUMMARY_PREFIX:-audit_summary}
+      LAKE_SUMMARY_GRACE_SEC: ${LAKE_SUMMARY_GRACE_SEC:-300}
+      LAKE_SMALL_FILE_MB: ${LAKE_SMALL_FILE_MB:-64}
+    depends_on: [postgres, s3]
 
   kafka-exporter:
     image: danielqsj/kafka-exporter:v1.7.0

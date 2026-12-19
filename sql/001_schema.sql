@@ -41,3 +41,28 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS audit_created ON audit_log (created_at);  -- retention purge
+
+-- Lake maintenance (jobs/lake_maintenance.py): S3 growth, job runs, retention.
+CREATE TABLE IF NOT EXISTS lake_storage_stats (
+    recorded_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    duration_ms             BIGINT,
+    raw_bytes               BIGINT,
+    raw_files               BIGINT,
+    small_files             BIGINT,
+    summary_files           BIGINT,
+    summary_bytes           BIGINT,
+    oldest_partition        TEXT,
+    newest_file_age_sec     BIGINT,
+    partitions_compacted    INTEGER,
+    files_before            INTEGER,
+    files_after             INTEGER,
+    rows_compacted          BIGINT,
+    summary_built           INTEGER,
+    retention_deleted_files INTEGER,
+    retention_deleted_bytes BIGINT,
+    status                  TEXT NOT NULL,
+    error                   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS lake_storage_stats_recorded
+    ON lake_storage_stats (recorded_at DESC);

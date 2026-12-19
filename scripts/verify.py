@@ -417,6 +417,29 @@ def checkpoint_available():
     return path is not None, path or f"no completed checkpoint under {cfg.checkpoint_dir}"
 
 
+def lake_maintenance_stats():
+    """lake-maintenance recorded a recent successful S3 stats snapshot."""
+    from common import connect_db
+
+    with connect_db() as conn:
+        row = conn.execute(
+            "SELECT recorded_at, raw_files, raw_bytes, small_files, "
+            "summary_files, status, error FROM lake_storage_stats "
+            "ORDER BY recorded_at DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        return False, "no lake_storage_stats rows"
+    recorded_at, raw_files, raw_bytes, small_files, summary_files, status, error = row
+    age = (datetime.now(timezone.utc) - recorded_at).total_seconds()
+    max_age = max(180, 3 * cfg.lake_maintenance_interval_sec + 60)
+    ok = status == "ok" and age <= max_age
+    return ok, (
+        f"age={age:.0f}s raw_files={raw_files} raw_bytes={raw_bytes} "
+        f"small={small_files} summaries={summary_files} status={status}"
+        + (f" error={error}" if error else "")
+    )
+
+
 def main():
     check("kafka topics partitions + rf", topics)
     check("generator rate", generator_rate)
@@ -426,6 +449,7 @@ def main():
     check("R1 detection latency p95", latency_p95)
     check("R2 alert rate sane", r2_rate_sane)
     check("lake parquet fresh", lake_fresh)
+    check("lake maintenance stats fresh", lake_maintenance_stats)
     check("review + audit", review_table_works)
     check("late data in review queue", late_goes_to_review)
     check("PASS alert not stored", pass_not_stored)

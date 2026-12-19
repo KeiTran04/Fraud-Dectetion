@@ -22,6 +22,7 @@ transactions carry `is_fraud_label=1`.
 """
 from datetime import datetime, timedelta, timezone
 
+from jobs.duckdb_utils import sql_str
 from settings import cfg
 
 ALERT_GRACE_S = 150
@@ -42,7 +43,7 @@ def show(title, rows, headers):
 
 
 def _scan_bounds(start, end):
-    """Loose ISO-string bounds for pyarrow file/row-group pruning.
+    """Loose ISO-string bounds for Parquet file/row-group pruning.
 
     `iso()` drops '.000000', so comparing against a fractional bound would
     order '...:00Z' after '...:00.500000Z'. Plain second prefixes sort before
@@ -52,6 +53,16 @@ def _scan_bounds(start, end):
     lo = start.strftime("%Y-%m-%dT%H:%M:%S")
     hi = (end + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
     return lo, hi
+
+
+def lake_view_sql(pattern, start, end):
+    """SQL view over the exact lake window; bounds also push into Parquet stats."""
+    lo, hi = _scan_bounds(start, end)
+    return f"""CREATE OR REPLACE VIEW lake_raw AS
+        SELECT * FROM read_parquet({sql_str(pattern)}, hive_partitioning=true)
+        WHERE ingested_at >= {sql_str(lo)} AND ingested_at < {sql_str(hi)}
+          AND epoch(CAST(ingested_at AS TIMESTAMP)) >= {start.timestamp():.6f}
+          AND epoch(CAST(ingested_at AS TIMESTAMP)) < {end.timestamp():.6f}"""
 
 
 def lake_start(start):
@@ -141,133 +152,127 @@ def quality_metrics(con):
 
 
 def main():
+    import tempfile
+
     import duckdb
-    import pyarrow as pa
-    import pyarrow.dataset as ds
 
     from common import connect_db
-    from jobs.lake_writer import filesystem
+    from jobs.duckdb_utils import configure_duckdb, insert_rows
 
     end = datetime.now(timezone.utc) - timedelta(seconds=ALERT_GRACE_S)
     start = end - timedelta(hours=cfg.audit_window_hours)
-    lo, hi = _scan_bounds(lake_start(start), end)
-    con = duckdb.connect()
-    # One thread keeps DuckDB/Arrow scan buffers bounded; the scan is fast.
-    con.execute("SET threads=1")
-    con.execute(
-        "CREATE TABLE alert_rows ("
-        "alert_id VARCHAR, transaction_id VARCHAR, rule_id VARCHAR)"
-    )
-
-    with connect_db() as conn:
-        coverage_rows = conn.execute(
-            # older than the grace period: anything newer legitimately is not
-            # in the lake yet, and flagging it would be a false alarm
-            "SELECT transaction_id FROM alerts "
-            "WHERE created_at >= now() - make_interval(hours => %s) "
-            "AND created_at < now() - interval '150 seconds' "
-            "ORDER BY created_at DESC LIMIT 1000",
-            (cfg.audit_window_hours,),
-        ).fetchall()
-        late_total = conn.execute(
-            "SELECT count(*) FROM alerts "
-            "WHERE rule_id = 'LATE_DATA' "
-            "AND created_at >= now() - make_interval(hours => %s) "
-            "AND created_at < now() - interval '150 seconds'",
-            (cfg.audit_window_hours,),
-        ).fetchone()[0]
-        # Server-side cursor + Arrow batches: default windows hold hundreds of
-        # thousands of alerts, and row-by-row executemany is slow and kept in RAM.
-        with conn.cursor(name="audit_alerts") as cur:
-            cur.execute(
-                "SELECT alert_id, transaction_id, rule_id FROM alerts "
-                "WHERE rule_id <> 'LATE_DATA' "
-                "AND created_at >= now() - make_interval(hours => %s) "
-                "AND created_at < now() - interval '150 seconds'",
-                (cfg.audit_window_hours,),
+    window_start = lake_start(start)
+    with tempfile.TemporaryDirectory(prefix="fraud-audit-") as tmpdir:
+        con = duckdb.connect(f"{tmpdir}/audit.duckdb")
+        try:
+            configure_duckdb(
+                con,
+                cfg.minio_endpoint,
+                cfg.minio_access_key,
+                cfg.minio_secret_key,
+                memory_limit=cfg.audit_memory_limit,
+                temp_directory=f"{tmpdir}/spill",
             )
-            while batch := cur.fetchmany(10_000):
-                con.register("batch", pa.table({
-                    "alert_id": [r[0] for r in batch],
-                    "transaction_id": [r[1] for r in batch],
-                    "rule_id": [r[2] for r in batch],
-                }))
-                con.execute(
-                    "INSERT INTO alert_rows "
-                    "SELECT alert_id, transaction_id, rule_id FROM batch"
-                )
-                con.unregister("batch")
+            con.execute(
+                "CREATE TABLE alert_rows ("
+                "alert_id VARCHAR, transaction_id VARCHAR, rule_id VARCHAR)"
+            )
 
-    con.execute("CREATE TABLE alert_txns (transaction_id VARCHAR)")
-    con.register("batch", pa.table({
-        "transaction_id": pa.array(
-            [r[0] for r in coverage_rows], type=pa.string()
-        ),
-    }))
-    con.execute("INSERT INTO alert_txns SELECT transaction_id FROM batch")
-    con.unregister("batch")
+            with connect_db() as conn:
+                coverage_rows = conn.execute(
+                    # older than the grace period: anything newer legitimately
+                    # is not in the lake yet, flagging it would be a false alarm
+                    "SELECT transaction_id FROM alerts "
+                    "WHERE created_at >= now() - make_interval(hours => %s) "
+                    "AND created_at < now() - interval '150 seconds' "
+                    "ORDER BY created_at DESC LIMIT 1000",
+                    (cfg.audit_window_hours,),
+                ).fetchall()
+                late_total = conn.execute(
+                    "SELECT count(*) FROM alerts "
+                    "WHERE rule_id = 'LATE_DATA' "
+                    "AND created_at >= now() - make_interval(hours => %s) "
+                    "AND created_at < now() - interval '150 seconds'",
+                    (cfg.audit_window_hours,),
+                ).fetchone()[0]
+                # Server-side cursor keeps Postgres rows bounded; DuckDB inserts
+                # in 1000-row multi-row statements (no pyarrow dependency).
+                with conn.cursor(name="audit_alerts") as cur:
+                    cur.execute(
+                        "SELECT alert_id, transaction_id, rule_id FROM alerts "
+                        "WHERE rule_id <> 'LATE_DATA' "
+                        "AND created_at >= now() - make_interval(hours => %s) "
+                        "AND created_at < now() - interval '150 seconds'",
+                        (cfg.audit_window_hours,),
+                    )
+                    while batch := cur.fetchmany(10_000):
+                        insert_rows(
+                            con,
+                            "alert_rows",
+                            ["alert_id", "transaction_id", "rule_id"],
+                            batch,
+                            chunk_size=1000,
+                        )
 
-    dataset = ds.dataset(
-        f"{cfg.lake_bucket}/{cfg.lake_prefix}",
-        filesystem=filesystem(),
-        format="parquet",
-        partitioning="hive",
-    )
-    # Push the window filter into pyarrow so only matching files/row groups are
-    # scanned, then let DuckDB stream the rows.
-    window = dataset.filter(
-        (ds.field("ingested_at") >= lo) & (ds.field("ingested_at") < hi)
-    )
-    con.register("lake_raw", window)
-    load_txns(con, lake_start(start), end, scoped=True)
+            con.execute("CREATE TABLE alert_txns (transaction_id VARCHAR)")
+            insert_rows(
+                con,
+                "alert_txns",
+                ["transaction_id"],
+                coverage_rows,
+                chunk_size=1000,
+            )
 
-    total, coverage = con.execute(
-        """SELECT (SELECT count(*) FROM alert_txns),
-                  (SELECT count(*) FROM alert_txns a
-                   WHERE EXISTS (SELECT 1 FROM txns t
-                                 WHERE t.transaction_id = a.transaction_id))"""
-    ).fetchone()
-    lake_rows = con.execute(
-        "SELECT count(*) FROM lake_raw "
-        "WHERE epoch(CAST(ingested_at AS TIMESTAMP)) >= ? "
-        "AND epoch(CAST(ingested_at AS TIMESTAMP)) < ?",
-        [lake_start(start).timestamp(), end.timestamp()],
-    ).fetchone()[0]
+            pattern = f"s3://{cfg.lake_bucket}/{cfg.lake_prefix}/**/*.parquet"
+            con.execute(lake_view_sql(pattern, window_start, end))
+            load_txns(con, window_start, end, scoped=True)
 
-    print(f"lake rows (window)    : {lake_rows:,}")
-    print(f"lake unique txns      : {con.execute('SELECT count(*) FROM txns').fetchone()[0]:,}"
-          f" in audit window ({cfg.audit_window_hours}h, older than 150s)")
-    print(f"alerts checked        : {total:,} (in window, older than 2.5 min)")
-    print(f"alerts found in lake  : {coverage:,}" + (
-        f"  ({100 * coverage / total:.1f}% coverage)" if total else ""))
+            total, coverage = con.execute(
+                """SELECT (SELECT count(*) FROM alert_txns),
+                          (SELECT count(*) FROM alert_txns a
+                           WHERE EXISTS (SELECT 1 FROM txns t
+                                         WHERE t.transaction_id = a.transaction_id))"""
+            ).fetchone()
+            lake_rows = con.execute(
+                "SELECT count(*) FROM lake_raw"
+            ).fetchone()[0]
 
-    show("top cards by transaction count (window)",
-         con.execute("SELECT card_id, count(*) c, sum(amount) total FROM lake_raw "
-                     "GROUP BY 1 ORDER BY c DESC LIMIT 5").fetchall(),
-         ["card_id", "count", "amount"])
-    show("volume by merchant_category (window)",
-         con.execute("SELECT merchant_category, count(*) c, avg(amount)::BIGINT avg_amount "
-                     "FROM lake_raw GROUP BY 1 ORDER BY c DESC").fetchall(),
-         ["category", "count", "avg_amount"])
+            print(f"lake rows (window)    : {lake_rows:,}")
+            print(f"lake unique txns      : {con.execute('SELECT count(*) FROM txns').fetchone()[0]:,}"
+                  f" in audit window ({cfg.audit_window_hours}h, older than 150s)")
+            print(f"alerts checked        : {total:,} (in window, older than 2.5 min)")
+            print(f"alerts found in lake  : {coverage:,}" + (
+                f"  ({100 * coverage / total:.1f}% coverage)" if total else ""))
 
-    quality = quality_metrics(con)
-    show(f"detection quality (last {cfg.audit_window_hours}h, LATE_DATA excluded; "
-         f"{late_total:,} late alerts skipped)",
-         [
-             (
-                 m["rule_id"], m["matched_alerts"], m["missing_txn"], m["tp_alerts"],
-                 f"{m['precision']:.1f}%", m["fraud_txns_hit"], m["fraud_txns"],
-                 f"{m['txn_recall']:.1f}%", m["incidents_hit"],
-                 m["fraud_incidents"], f"{m['incident_recall']:.1f}%",
-             )
-             for m in quality
-         ],
-         QUALITY_HEADERS)
+            show("top cards by transaction count (window)",
+                 con.execute("SELECT card_id, count(*) c, sum(amount) total FROM lake_raw "
+                             "GROUP BY 1 ORDER BY c DESC LIMIT 5").fetchall(),
+                 ["card_id", "count", "amount"])
+            show("volume by merchant_category (window)",
+                 con.execute("SELECT merchant_category, count(*) c, avg(amount)::BIGINT avg_amount "
+                             "FROM lake_raw GROUP BY 1 ORDER BY c DESC").fetchall(),
+                 ["category", "count", "avg_amount"])
 
-    if total and coverage < total:
-        print(f"\nWARN: {total - coverage} alerts reference transactions missing from the lake")
-        return 1
-    return 0
+            quality = quality_metrics(con)
+            show(f"detection quality (last {cfg.audit_window_hours}h, LATE_DATA excluded; "
+                 f"{late_total:,} late alerts skipped)",
+                 [
+                     (
+                         m["rule_id"], m["matched_alerts"], m["missing_txn"], m["tp_alerts"],
+                         f"{m['precision']:.1f}%", m["fraud_txns_hit"], m["fraud_txns"],
+                         f"{m['txn_recall']:.1f}%", m["incidents_hit"],
+                         m["fraud_incidents"], f"{m['incident_recall']:.1f}%",
+                     )
+                     for m in quality
+                 ],
+                 QUALITY_HEADERS)
+
+            if total and coverage < total:
+                print(f"\nWARN: {total - coverage} alerts reference transactions missing from the lake")
+                return 1
+            return 0
+        finally:
+            con.close()
 
 
 if __name__ == "__main__":

@@ -129,6 +129,60 @@
           "legendFormat": "id"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Lake storage size (bytes)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 28},
+      "fieldConfig": {
+        "defaults": {"unit": "bytes", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT recorded_at AS time, raw_bytes AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Lake files (raw / small)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 28},
+      "fieldConfig": {
+        "defaults": {"unit": "short", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT recorded_at AS time, 'raw_files' AS metric, raw_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) UNION ALL SELECT recorded_at AS time, 'small_files' AS metric, small_files AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Lake maintenance duration by status (ms)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 28},
+      "fieldConfig": {
+        "defaults": {"unit": "ms", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "refId": "A",
+          "rawSql": "SELECT recorded_at AS time, status AS metric, duration_ms AS value FROM lake_storage_stats WHERE $__timeFilter(recorded_at) ORDER BY 1"
+        }
+      ]
     }
   ],
   "schemaVersion": 39

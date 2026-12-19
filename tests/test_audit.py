@@ -2,10 +2,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from jobs.duckdb_utils import insert_rows
 from scripts.audit import (
     QUALITY_HEADERS,
     _scan_bounds,
     lake_start,
+    lake_view_sql,
     load_txns,
     quality_metrics,
 )
@@ -33,6 +35,39 @@ def test_scan_bounds_are_loose_superset_of_window():
     ]
     assert all(lo <= s < hi for s in inside)
     assert all(not (lo <= s < hi) for s in outside)
+
+
+def test_lake_view_sql_applies_loose_and_exact_window():
+    start = datetime(2026, 12, 18, 16, 0, 0, 500000, tzinfo=timezone.utc)
+    end = start + timedelta(hours=2)
+    sql = lake_view_sql("s3://bucket/transactions/**/*.parquet", start, end)
+    assert "read_parquet('s3://bucket/transactions/**/*.parquet'" in sql
+    assert "hive_partitioning=true" in sql
+    assert "ingested_at >= '2026-12-18T16:00:00'" in sql
+    assert "ingested_at < '2026-12-18T18:00:01'" in sql
+    assert f">= {start.timestamp():.6f}" in sql
+    assert f"< {end.timestamp():.6f}" in sql
+
+
+def test_insert_rows_chunks_with_parameters():
+    duckdb = pytest.importorskip("duckdb")
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE alert_rows "
+        "(alert_id VARCHAR, transaction_id VARCHAR, rule_id VARCHAR)"
+    )
+    rows = [(f"a{i}", f"t{i}", "R2_VELOCITY") for i in range(5)]
+    insert_rows(
+        con,
+        "alert_rows",
+        ["alert_id", "transaction_id", "rule_id"],
+        rows,
+        chunk_size=2,
+    )
+    assert con.execute("SELECT count(*) FROM alert_rows").fetchone()[0] == 5
+    assert con.execute(
+        "SELECT transaction_id FROM alert_rows WHERE alert_id = 'a4'"
+    ).fetchone()[0] == "t4"
 
 
 def duckdb_con():

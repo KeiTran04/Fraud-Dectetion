@@ -65,6 +65,22 @@ class Config:
         self.lake_bucket = os.getenv("LAKE_BUCKET", "fraud-warehouse")
         self.lake_prefix = os.getenv("LAKE_PREFIX", "transactions")
         self.lake_flush_sec = int(os.getenv("LAKE_FLUSH_SEC", "60"))
+        self.lake_retention_hours = int(os.getenv("LAKE_RETENTION_HOURS", "48"))
+        self.lake_compact_min_age_sec = int(
+            os.getenv("LAKE_COMPACT_MIN_AGE_SEC", "120")
+        )
+        self.lake_compact_target_rows = int(
+            os.getenv("LAKE_COMPACT_TARGET_ROWS", "500000")
+        )
+        self.lake_maintenance_interval_sec = int(
+            os.getenv("LAKE_MAINTENANCE_INTERVAL_SEC", "60")
+        )
+        self.lake_summary_prefix = os.getenv("LAKE_SUMMARY_PREFIX", "audit_summary")
+        self.lake_summary_grace_sec = int(
+            os.getenv("LAKE_SUMMARY_GRACE_SEC", "300")
+        )
+        self.lake_small_file_mb = int(os.getenv("LAKE_SMALL_FILE_MB", "64"))
+        self.audit_memory_limit = os.getenv("AUDIT_MEMORY_LIMIT", "128MB")
 
         # --- generator ------------------------------------------------------
         self.tps = int(os.getenv("TPS", "500"))
