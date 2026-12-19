@@ -129,7 +129,7 @@ def test_batch_commits_postgres_then_consumer_once_for_all_messages():
     assert consumer.seeks == []
 
 
-def test_batch_failure_rolls_back_and_rewinds_to_the_failed_offset():
+def test_batch_failure_rolls_back_and_rewinds_to_the_batch_start():
     tp = ("fraud.alerts", 3)
     conn, consumer = _BatchConn(), _BatchConsumer()
     msgs = [_Msg(10, "a"), _Msg(11, "bad"), _Msg(12, "c")]
@@ -140,7 +140,7 @@ def test_batch_failure_rolls_back_and_rewinds_to_the_failed_offset():
     assert conn.rollbacks == 1
     assert conn.commits == 0
     assert consumer.commits == []  # offset not advanced past the failure
-    assert consumer.seeks == [(tp, 11)]
+    assert consumer.seeks == [(tp, 10)]
 
 
 def test_purge_old_deletes_alerts_and_audit_by_age():

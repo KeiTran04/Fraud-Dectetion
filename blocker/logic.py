@@ -43,8 +43,9 @@ def consume_batch(conn, tp, messages, consumer, apply):
 
     The consumer offset is committed only after Postgres commits, so a crash
     between the two re-delivers (idempotent) instead of skipping. On failure
-    the transaction is rolled back and the consumer rewinds to the failed
-    message. Returns (failed_message, error) or (None, None).
+    the transaction is rolled back and the consumer rewinds to the first
+    message of the batch, because earlier messages in it were rolled back too.
+    Returns (failed_message, error) or (None, None).
     """
     for msg in messages:
         try:
@@ -54,7 +55,7 @@ def consume_batch(conn, tp, messages, consumer, apply):
                 conn.rollback()
             except Exception:
                 pass  # broken connection: the caller reconnects
-            consumer.seek(tp, msg.offset)
+            consumer.seek(tp, messages[0].offset)
             return msg, exc
     conn.commit()
     consumer.commit({tp: messages[-1].offset + 1})

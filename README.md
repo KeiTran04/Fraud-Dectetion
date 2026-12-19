@@ -235,7 +235,7 @@ hoàn chỉnh, chạy tiếp không trùng/không mất block.
 - **Health endpoint chỉ đo sức sống của vòng poll**, không đo broker: khi Kafka chết,
   `consumer.poll()` vẫn trả rỗng mỗi giây nên `/health` còn 200 (thấy rõ qua
   `last_alert_at` đứng yên); thread chết hoặc poll treo > 30s mới 503. Consumer tự retry +
-  reconnect 5s; Postgres lỗi thì rollback, seek lại message lỗi, thử lại. Alert batch
+  reconnect 5s; Postgres lỗi thì rollback cả batch, seek lại đầu batch, thử lại. Alert batch
   commit một transaction Postgres, offset Kafka commit sau khi Postgres commit (crash giữa
   hai bước → redeliver, idempotent theo `alert_id`).
 - **Retention:** `ALERT_RETENTION_HOURS` (mặc định 24, `0` = giữ mãi); thread purge chạy
