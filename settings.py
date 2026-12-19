@@ -13,18 +13,29 @@ class Config:
         self.topic_transactions = os.getenv("TOPIC_TRANSACTIONS", "transactions")
         self.topic_alerts = os.getenv("TOPIC_ALERTS", "fraud.alerts")
         self.partitions = int(os.getenv("PARTITIONS", "6"))
+        # Topic replication. The compose cluster is 3 KRaft brokers with rf=3;
+        # localhost defaults stay 1 for a single-broker dev setup.
+        self.replication_factor = int(os.getenv("REPLICATION_FACTOR", "1"))
+        self.min_insync_replicas = int(os.getenv("MIN_INSYNC_REPLICAS", "1"))
+        # How far back scripts.audit measures precision/recall.
+        self.audit_window_hours = int(os.getenv("AUDIT_WINDOW_HOURS", "24"))
         self.postgres_dsn = os.getenv(
             "POSTGRES_DSN", "postgresql://fraud:fraud@localhost:5432/fraud"
         )
 
         # --- flink job (critical path) --------------------------------------
         self.parallelism = int(os.getenv("FLINK_PARALLELISM", "4"))
-        self.checkpoint_dir = os.getenv("CHECKPOINT_DIR", "file:///tmp/checkpoints")
+        # S3 is the default now that restore/checkpoint on S3 is verified;
+        # override with file:///... for a host-only PyFlink run.
+        self.checkpoint_dir = os.getenv("CHECKPOINT_DIR", "s3://fraud-checkpoints/flink")
         self.checkpoint_ms = int(os.getenv("CHECKPOINT_MS", "3000"))
         self.watermark_sec = int(os.getenv("WATERMARK_SEC", "10"))
         self.state_ttl_hours = int(os.getenv("STATE_TTL_HOURS", "24"))
-        self.state_backend = os.getenv("STATE_BACKEND", "hashmap")
+        self.state_backend = os.getenv("STATE_BACKEND", "rocksdb")
         self.restore_checkpoint = os.getenv("RESTORE_CHECKPOINT", "1") == "1"
+        self.rest_port = int(os.getenv("REST_PORT", "8081"))
+        self.flink_rest_url = os.getenv("FLINK_REST_URL", "http://localhost:8081")
+        self.prometheus_url = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
 
         # --- rules ----------------------------------------------------------
         self.r1_small_max = int(os.getenv("R1_SMALL_MAX", "25000"))
@@ -57,6 +68,8 @@ class Config:
 
         # --- generator ------------------------------------------------------
         self.tps = int(os.getenv("TPS", "500"))
+        # 0 -> ceil(TPS / 500); one worker owns cards[wid::workers].
+        self.generator_workers = int(os.getenv("GENERATOR_WORKERS", "0"))
         # 100k cards keeps normal traffic at ~1.5 txns/card/5min. With 10k cards
         # every card exceeded R2's 5/5min and ~99.7% alerted every minute.
         self.cards = int(os.getenv("CARDS", "100000"))

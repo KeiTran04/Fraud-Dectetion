@@ -1,0 +1,135 @@
+{
+  "uid": "fraud-ops",
+  "title": "Fraud POC — ops (throughput, lag, checkpoints, alerts)",
+  "timezone": "utc",
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Flink TPS in / out",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "fieldConfig": {
+        "defaults": {"unit": "short", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(flink_taskmanager_job_task_numRecordsOutPerSecond{task_name=~\"Source:.*\"})",
+          "legendFormat": "in (source out)"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(flink_taskmanager_job_task_numRecordsInPerSecond{task_name=~\"Map.*alerts.*Writer.*\"})",
+          "legendFormat": "out (alert sink in)"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Kafka consumer lag",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "fieldConfig": {
+        "defaults": {"unit": "short", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (consumergroup, topic) (kafka_consumergroup_lag)",
+          "legendFormat": "{{consumergroup}} / {{topic}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Checkpoint duration",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "fieldConfig": {
+        "defaults": {"unit": "ms", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(flink_jobmanager_job_lastCheckpointDuration)",
+          "legendFormat": "duration"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Checkpoint size",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "fieldConfig": {
+        "defaults": {"unit": "bytes", "custom": {"drawStyle": "line", "fillOpacity": 10}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(flink_jobmanager_job_lastCheckpointSize)",
+          "legendFormat": "size"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Checkpoints completed / failed",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "fieldConfig": {
+        "defaults": {"unit": "short", "custom": {"drawStyle": "line", "fillOpacity": 0}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(flink_jobmanager_job_numberOfCompletedCheckpoints)",
+          "legendFormat": "completed"
+        },
+        {
+          "refId": "B",
+          "expr": "max(flink_jobmanager_job_numberOfFailedCheckpoints)",
+          "legendFormat": "failed"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Alert rate (alerts/s)",
+      "datasource": {"type": "postgres", "uid": "fraudpg"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "fieldConfig": {
+        "defaults": {"unit": "reqps", "custom": {"drawStyle": "bars", "fillOpacity": 60}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT date_trunc('minute', created_at) AS time, count(*)::float / 60 AS value FROM alerts WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Last completed checkpoint id",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 24},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(flink_jobmanager_job_lastCompletedCheckpointId)",
+          "legendFormat": "id"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39
+}

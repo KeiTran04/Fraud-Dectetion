@@ -44,7 +44,10 @@ def ensure_topics(names):
             )
             try:
                 existing = set(admin.list_topics())
-                missing = [NewTopic(n, cfg.partitions, 1) for n in names if n not in existing]
+                missing = [
+                    NewTopic(n, cfg.partitions, cfg.replication_factor)
+                    for n in names if n not in existing
+                ]
                 if missing:
                     try:
                         admin.create_topics(missing)

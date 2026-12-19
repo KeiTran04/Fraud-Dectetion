@@ -13,9 +13,22 @@ ENV PYTHONUNBUFFERED=1
 COPY requirements-flink.txt .
 RUN pip install --no-cache-dir -r requirements-flink.txt
 
-# PyFlink loads connectors from a jar; version must match Flink 1.18
-RUN mkdir -p /opt/flink-jars && curl -fsSL -o /opt/flink-jars/flink-sql-connector-kafka-3.2.0-1.18.jar \
-    https://repo.maven.apache.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.2.0-1.18/flink-sql-connector-kafka-3.2.0-1.18.jar
+# PyFlink loads connectors from a jar; version must match Flink 1.18.
+# PyFlink's local MiniCluster never builds a PluginManager (only the standalone
+# entrypoints do), so a jar in pyflink/plugins is invisible. Everything goes on
+# the classpath (pyflink/lib) and is discovered through ServiceLoader instead:
+# S3 filesystem, Prometheus reporter, RocksDB state backend + native lib.
+RUN mkdir -p /opt/flink-jars /usr/local/lib/python3.10/site-packages/pyflink/lib \
+    && curl -fsSL -o /opt/flink-jars/flink-sql-connector-kafka-3.2.0-1.18.jar \
+        https://repo.maven.apache.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.2.0-1.18/flink-sql-connector-kafka-3.2.0-1.18.jar \
+    && curl -fsSL -o /usr/local/lib/python3.10/site-packages/pyflink/lib/flink-s3-fs-hadoop-1.18.1.jar \
+        https://repo.maven.apache.org/maven2/org/apache/flink/flink-s3-fs-hadoop/1.18.1/flink-s3-fs-hadoop-1.18.1.jar \
+    && curl -fsSL -o /usr/local/lib/python3.10/site-packages/pyflink/lib/flink-statebackend-rocksdb-1.18.1.jar \
+        https://repo.maven.apache.org/maven2/org/apache/flink/flink-statebackend-rocksdb/1.18.1/flink-statebackend-rocksdb-1.18.1.jar \
+    && curl -fsSL -o /usr/local/lib/python3.10/site-packages/pyflink/lib/frocksdbjni-6.20.3-ververica-2.0.jar \
+        https://repo.maven.apache.org/maven2/com/ververica/frocksdbjni/6.20.3-ververica-2.0/frocksdbjni-6.20.3-ververica-2.0.jar \
+    && cp /usr/local/lib/python3.10/site-packages/pyflink/plugins/metrics-prometheus/*.jar \
+        /usr/local/lib/python3.10/site-packages/pyflink/lib/
 
 COPY . .
 

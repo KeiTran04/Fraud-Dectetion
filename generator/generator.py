@@ -1,7 +1,10 @@
 """Synthetic transaction stream, keyed by card_id.
 
 card_id is the Kafka key so one card always lands on one partition: R1 needs to
-see the small swipe before the large one.
+see the small swipe before the large one. Each card is owned by exactly one
+generator worker (`cards[wid::workers]`), so per-card order, balances and the
+scheduled R1 follow-up stay inside that worker. `GENERATOR_WORKERS=0` starts
+ceil(TPS / 500) processes, each with its own producer and RNG seed.
 
 Fraud is injected on purpose (default 2%, PaySim's real rate is ~0.13%) and is
 labelled with `is_fraud_label` so an offline join (alert.transaction_id -> lake)
@@ -10,13 +13,21 @@ can measure precision/recall. The job strips the label before any rule sees it.
 """
 import heapq
 import logging
+import multiprocessing
 import random
+import secrets
+import signal
 import time
 
 import numpy as np
 
 from common import ensure_topics, new_producer
-from generator.model import new_txn, next_balance
+from generator.model import (
+    new_txn,
+    next_balance,
+    resolve_workers,
+    split_cards,
+)
 from settings import cfg
 
 log = logging.getLogger("generator")
@@ -33,17 +44,26 @@ def send(producer, balances, card_id, amount, ts_ms, label):
     )
 
 
-def main():
-    ensure_topics([cfg.topic_transactions])
+def run_worker(wid, workers, tps, seed):
+    """Own `cards[wid::workers]` and emit `tps / workers` TPS forever."""
+    random.seed(seed + wid)
+    np.random.seed((seed + wid) % (2**32))
+    all_cards = [f"CARD_{i:06d}" for i in range(cfg.cards)]
+    cards = split_cards(all_cards, wid, workers)
+    if not cards:
+        return
     producer = new_producer()
-    cards = [f"CARD_{i:06d}" for i in range(cfg.cards)]
     balances = {}
     scheduled = []  # (due_ms, card_id) — completes an R1 pattern later
-    batch = max(1, cfg.tps // 10)
+    worker_tps = tps / workers
+    batch = max(1, int(round(worker_tps / 10)))
     sent = 0
     ticks = 0
 
-    log.info("emitting %d TPS across %d cards", cfg.tps, cfg.cards)
+    log.info(
+        "worker %d/%d emitting %.0f TPS over %d cards",
+        wid, workers, worker_tps, len(cards),
+    )
     while True:
         started = time.time()
         now = int(started * 1000)
@@ -77,8 +97,64 @@ def main():
         if ticks % 10 == 0:  # let the producer batch for ~1s before forcing a flush
             producer.flush()
         if ticks % 100 == 0:
-            log.info("%d transactions sent", sent)
+            log.info("worker %d: %d transactions sent", wid, sent)
         time.sleep(max(0.0, 0.1 - (time.time() - started)))
+
+
+def main():
+    ensure_topics([cfg.topic_transactions])
+    workers = resolve_workers(cfg.generator_workers, cfg.tps, cfg.cards)
+    seed = secrets.randbits(32)
+    if workers == 1:
+        run_worker(0, 1, cfg.tps, seed)
+        return
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = []
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    log.info("starting %d generator workers for %d TPS", workers, cfg.tps)
+    unexpected_exit = False
+    try:
+        for wid in range(workers):
+            proc = ctx.Process(
+                target=run_worker,
+                args=(wid, workers, cfg.tps, seed),
+                name=f"generator-{wid}",
+            )
+            proc.start()
+            procs.append(proc)
+        while not stopping:
+            time.sleep(1)
+            dead = [proc for proc in procs if not proc.is_alive()]
+            if dead:
+                unexpected_exit = True
+                for proc in dead:
+                    log.error(
+                        "generator worker %s exited unexpectedly (code %s)",
+                        proc.name, proc.exitcode,
+                    )
+                break
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in procs:
+            proc.join(timeout=10)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+    if unexpected_exit:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

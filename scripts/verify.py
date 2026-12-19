@@ -3,14 +3,19 @@ running stack; nothing here is mocked.
 
     python -m scripts.verify     # exits 1 if anything is red
 """
+import json
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 import pyarrow.dataset as ds
 from kafka import KafkaConsumer, TopicPartition
+from kafka.admin import KafkaAdminClient
 
 from common import connect_db
+from jobs.checkpoints import latest_checkpoint
 from settings import cfg
 
 results = []
@@ -42,14 +47,37 @@ def scalar(sql, params=()):
 
 
 def topics():
+    names = [cfg.topic_transactions, cfg.topic_alerts]
     client = kafka()
     try:
-        parts = {t: len(client.partitions_for_topic(t) or ()) for t in
-                 (cfg.topic_transactions, cfg.topic_alerts)}
+        parts = {t: len(client.partitions_for_topic(t) or ()) for t in names}
     finally:
         client.close()
-    ok = all(n == cfg.partitions for n in parts.values())
-    return ok, str(parts)
+    admin = KafkaAdminClient(
+        bootstrap_servers=cfg.kafka_brokers,
+        client_id=f"verify-{time.time_ns()}",
+        request_timeout_ms=5000,
+    )
+    try:
+        descriptions = admin.describe_topics(names)
+    finally:
+        admin.close()
+    replicas, isr = [], []
+    for desc in descriptions:
+        for part in desc.get("partitions", []):
+            replicas.append(len(part.get("replicas", [])))
+            isr.append(len(part.get("isr", [])))
+    ok = (
+        all(n == cfg.partitions for n in parts.values())
+        and bool(replicas)
+        and all(n == cfg.replication_factor for n in replicas)
+        and all(n >= cfg.min_insync_replicas for n in isr)
+    )
+    return ok, (
+        f"partitions={parts} rf={sorted(set(replicas))} "
+        f"isr={sorted(set(isr))} (want rf={cfg.replication_factor}, "
+        f"min.isr={cfg.min_insync_replicas})"
+    )
 
 
 def generator_rate():
@@ -63,20 +91,39 @@ def generator_rate():
     return rate >= cfg.tps * 0.7, f"{rate:.0f}/s (target {cfg.tps})"
 
 
-def r1_flowing():
-    """R1 is the only auto-block path, so prove it flows, not just any alert."""
+def r1_flowing(timeout=60, poll=2):
+    """R1 is the only auto-block path, so prove it flows, not just any alert.
+
+    Poll instead of a fixed 10s window: a healthy pipeline passes on the first
+    poll, and a briefly stalled one gets the full timeout to catch up.
+    """
+    started = scalar("SELECT now()")
+    deadline = time.time() + timeout
+    delta = fresh = 0
     client = kafka()
     try:
         before = total_offsets(client, cfg.topic_alerts)
-        time.sleep(10)
-        delta = total_offsets(client, cfg.topic_alerts) - before
+        while True:
+            time.sleep(poll)
+            delta = total_offsets(client, cfg.topic_alerts) - before
+            fresh = scalar(
+                "SELECT count(*) FROM alerts WHERE rule_id = 'R1_SMALL_LARGE' "
+                "AND created_at > %s",
+                (started,),
+            )
+            if delta > 0 and fresh > 0:
+                ok = True
+                break
+            if time.time() >= deadline:
+                ok = False
+                break
     finally:
         client.close()
-    detected = scalar(
-        "SELECT count(*) FROM alerts WHERE rule_id = 'R1_SMALL_LARGE' "
-        "AND created_at > now() - interval '5 minutes'"
+    elapsed = timeout - max(0.0, deadline - time.time())
+    return ok, (
+        f"+{delta} alerts, {fresh} new R1 in {elapsed:.0f}s "
+        f"(timeout {timeout}s)"
     )
-    return delta > 0 and detected > 0, f"+{delta} alerts in 10s, {detected} recent R1"
 
 
 def _test_alert(card, alert_id, txn_id):
@@ -290,8 +337,70 @@ def api_key_auth():
     )
 
 
+def _get_json(url, timeout=5):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def flink_job_running():
+    """Flink MiniCluster REST on :8081 reports at least one RUNNING job."""
+    data = _get_json(cfg.flink_rest_url.rstrip("/") + "/jobs/overview")
+    jobs = data.get("jobs", [])
+    running = [j for j in jobs if j.get("state") == "RUNNING"]
+    states = [f"{j.get('name')}={j.get('state')}" for j in jobs]
+    return bool(running), ", ".join(states) or "no jobs"
+
+
+def _prom_query(expr):
+    url = (
+        cfg.prometheus_url.rstrip("/")
+        + "/api/v1/query?query="
+        + urllib.parse.quote(expr)
+    )
+    data = _get_json(url)
+    if data.get("status") != "success":
+        raise RuntimeError(f"prometheus query failed: {data}")
+    return data["data"]["result"]
+
+
+def prometheus_targets():
+    """Both scrape jobs (kafka-exporter + flink) must be UP in Prometheus."""
+    deadline = time.time() + 30
+    while True:
+        data = _get_json(cfg.prometheus_url.rstrip("/") + "/api/v1/targets")
+        targets = {
+            t["labels"]["job"]: t["health"]
+            for t in data["data"]["activeTargets"]
+        }
+        ok = all(targets.get(job) == "up" for job in ("flink", "kafka-exporter"))
+        if ok or time.time() >= deadline:
+            return ok, f"targets={targets}"
+        time.sleep(2)
+
+
+def kafka_lag_metric():
+    """kafka-exporter reports live consumer-group lag through Prometheus."""
+    result = _prom_query("count(kafka_consumergroup_lag)")
+    count = int(float(result[0]["value"][1])) if result else 0
+    return count > 0, f"{count} consumer groups with kafka_consumergroup_lag"
+
+
+def flink_checkpoint_metric():
+    """Flink's Prometheus reporter exposes completed checkpoint duration."""
+    result = _prom_query("max(flink_jobmanager_job_lastCheckpointDuration)")
+    value = float(result[0]["value"][1]) if result else None
+    return value is not None and value >= 0, (
+        f"lastCheckpointDuration={value} ms" if result else "metric missing"
+    )
+
+
+def checkpoint_available():
+    path = latest_checkpoint(cfg.checkpoint_dir)
+    return path is not None, path or f"no completed checkpoint under {cfg.checkpoint_dir}"
+
+
 def main():
-    check("kafka topics with %d partitions" % cfg.partitions, topics)
+    check("kafka topics partitions + rf", topics)
     check("generator rate", generator_rate)
     check("R1 alerts flowing", r1_flowing)
     check("blocker dedup + re-block", blocker_logic)
@@ -303,6 +412,11 @@ def main():
     check("late data in review queue", late_goes_to_review)
     check("PASS alert not stored", pass_not_stored)
     check("blocker API key auth", api_key_auth)
+    check("flink job RUNNING via REST", flink_job_running)
+    check("prometheus targets up", prometheus_targets)
+    check("kafka consumer lag metric", kafka_lag_metric)
+    check("flink checkpoint metric", flink_checkpoint_metric)
+    check("checkpoint available", checkpoint_available)
 
     for ok, name, detail in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name:<32} {detail}")

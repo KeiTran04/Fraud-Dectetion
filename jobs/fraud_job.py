@@ -86,24 +86,56 @@ def late_alert(txn):
     )
 
 
-def main():
-    config = Configuration()
+def configure(config):
+    """Wire checkpoint storage, state backend, REST and metrics reporters."""
     config.set_string("state.checkpoints.dir", cfg.checkpoint_dir)
     config.set_string("execution.checkpointing.interval", f"{cfg.checkpoint_ms} ms")
     config.set_string("execution.checkpointing.mode", "EXACTLY_ONCE")
     config.set_string("execution.checkpointing.timeout", "60000 ms")
     config.set_string("execution.checkpointing.min-pause", "1000 ms")
     config.set_string("execution.checkpointing.max-concurrent-checkpoints", "1")
-    # 3, not 0: one slow MinIO write must not kill a job that is otherwise fine
+    # 3, not 0: one slow S3 write must not kill a job that is otherwise fine
     config.set_string("execution.checkpointing.tolerable-failed-checkpoints", "3")
-    config.set_string("state.backend", cfg.state_backend)
+    config.set_string("state.backend.type", cfg.state_backend)
     if cfg.state_backend == "rocksdb":
         config.set_string("state.backend.incremental", "true")
-
-    if cfg.restore_checkpoint and (restore := latest_checkpoint(cfg.checkpoint_dir)):
+        # RocksDB memtables are sized from managed memory. The MiniCluster
+        # default is only a few MB, so RocksDB flushes constantly (see WARN).
+        config.set_string("taskmanager.memory.managed.size", "512mb")
+    if cfg.checkpoint_dir.startswith("s3://"):
+        config.set_string("s3.endpoint", cfg.minio_endpoint)
+        config.set_string("s3.path.style.access", "true")
+        config.set_string("s3.access-key", cfg.minio_access_key)
+        config.set_string("s3.secret-key", cfg.minio_secret_key)
+    config.set_string("rest.bind-port", str(cfg.rest_port))
+    config.set_string("rest.bind-address", "0.0.0.0")
+    config.set_string(
+        "metrics.reporter.prom.factory.class",
+        "org.apache.flink.metrics.prometheus.PrometheusReporterFactory",
+    )
+    config.set_string("metrics.reporter.prom.port", "9249")
+    if cfg.restore_checkpoint and (
+        restore := latest_checkpoint(cfg.checkpoint_dir, attempts=30, retry_delay=2)
+    ):
         log.info("restoring from %s", restore)
         config.set_string("execution.savepoint.path", restore)
 
+
+def initialize_filesystems(config):
+    """PyFlink's local executor never calls FileSystem.initialize, so S3 would
+    fall back to an empty config (no credentials/endpoint). Initialize it here
+    with the same Configuration the job uses."""
+    from pyflink.java_gateway import get_gateway
+
+    get_gateway().jvm.org.apache.flink.core.fs.FileSystem.initialize(
+        config._j_configuration
+    )
+
+
+def main():
+    config = Configuration()
+    configure(config)
+    initialize_filesystems(config)
     env = StreamExecutionEnvironment.get_execution_environment(config)
     env.add_jars(KAFKA_JAR)
     env.set_parallelism(cfg.parallelism)

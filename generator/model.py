@@ -4,6 +4,7 @@ Balances were a fixed 20M before; new_balance could go negative. Any audit or
 Phase-A feature built on balances read garbage. `next_balance` now carries a
 per-card balance and clamps at zero.
 """
+import math
 import random
 from datetime import datetime, timezone
 
@@ -18,6 +19,21 @@ FIELDS = (
     "latitude", "longitude", "device_id", "ip_address", "old_balance",
     "new_balance", "transaction_time", "ingested_at", "is_fraud_label",
 )
+
+
+def resolve_workers(requested, tps, cards):
+    """0 = auto: one worker per 500 TPS, clamped to [1, cards]."""
+    cards = max(1, int(cards))
+    if requested and requested > 0:
+        workers = int(requested)
+    else:
+        workers = math.ceil(max(tps, 1) / 500)
+    return max(1, min(cards, workers))
+
+
+def split_cards(cards, wid, workers):
+    """Disjoint card slices: each card has exactly one owner worker."""
+    return cards[wid::workers]
 
 
 def iso(ms):
