@@ -211,8 +211,10 @@ hoàn chỉnh, chạy tiếp không trùng/không mất block.
   không đủ chi tiết để thay audit (cần transaction/card/thời gian cho precision/recall).
   Audit vẫn quét raw compacted. Summary giữ lại sau khi retention xoá raw.
 - **Retention** mặc định giữ raw 48h; nếu cần chi tiết quá 48h phải tăng
-  `LAKE_RETENTION_HOURS`. `lake_storage_stats` row lỗi trước snapshot có thể mang số 0;
-  đọc kèm cột `status`/`error`.
+  `LAKE_RETENTION_HOURS`. Trong một chu kỳ, summary cho giờ đã đóng được dựng **trước** khi
+  xoá raw hết hạn; file hết hạn không bị compaction; nếu dựng summary lỗi thì chu kỳ đó
+  không xoá raw. `lake_storage_stats` row lỗi trước snapshot có thể mang số 0; đọc kèm cột
+  `status`/`error`.
 - **Replay:** `scripts/replay_sample.py` đọc CSV/Parquet, sort toàn bộ rows trong RAM
   (`shortcut: --limit hoặc sort ngoài nếu file lớn hơn RAM`), chạy đơn process; không kèm
   dataset mẫu. Generator live đã chia nhiều worker process tự động (`GENERATOR_WORKERS=0`

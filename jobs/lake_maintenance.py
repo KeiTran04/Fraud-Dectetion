@@ -388,15 +388,11 @@ def run_once(fs=None, now=None, record=True):
         expired = retention_files(
             raw_files, cfg.lake_prefix, now, cfg.lake_retention_hours
         )
-        for info in expired:
-            fs.delete_file(info.path)
-        result["retention_deleted_files"] = len(expired)
-        result["retention_deleted_bytes"] = sum(i.size for i in expired)
-        if expired:
-            raw_files = list_parquet(fs, raw_base)
+        expired_paths = {info.path for info in expired}
+        live_files = [info for info in raw_files if info.path not in expired_paths]
 
         groups = compact_groups(
-            raw_files,
+            live_files,
             cfg.lake_prefix,
             now,
             cfg.lake_compact_min_age_sec,
@@ -449,6 +445,11 @@ def run_once(fs=None, now=None, record=True):
                         result["summary_built"] += 1
                 finally:
                     con.close()
+
+        for info in expired:
+            fs.delete_file(info.path)
+        result["retention_deleted_files"] = len(expired)
+        result["retention_deleted_bytes"] = sum(i.size for i in expired)
 
         snapshot = collect_storage_stats(
             fs,
