@@ -2,7 +2,8 @@
 
 Balances were a fixed 20M before; new_balance could go negative. Any audit or
 Phase-A feature built on balances read garbage. `next_balance` now carries a
-per-card balance and clamps at zero.
+per-card balance and tops a card up before a swipe it cannot cover, so the
+balance never goes negative and never hides an overdraft as a clamped zero.
 """
 import math
 import random
@@ -40,12 +41,22 @@ def iso(ms):
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def parse_iso(value):
+    """ISO-8601 UTC string ('Z' or '+00:00') -> aware datetime, or None."""
+    if value is None:
+        return None
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
 def next_balance(balances, card_id, amount, rng=random):
-    """old/new balance for one swipe. Top up a low card instead of going negative."""
+    """old/new balance for one swipe. A card that cannot cover the swipe is
+    topped up first, so it never overdrafts and never hides an overdraft as a
+    clamped zero (a 9M swipe on a 1M card used to read new_balance == 0)."""
     old = balances.get(card_id)
-    if old is None or old < 1_000_000:
-        old = rng.randint(5_000_000, 50_000_000)
-    new = max(0, old - amount)
+    if old is None or old < amount:
+        floor = max(amount, 5_000_000)
+        old = rng.randint(floor, max(floor, 50_000_000))
+    new = old - amount
     balances[card_id] = new
     return old, new
 

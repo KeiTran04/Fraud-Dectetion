@@ -18,33 +18,45 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from common import ensure_topics, new_consumer
+from generator.model import FIELDS, parse_iso
 from settings import cfg
 
 log = logging.getLogger("lake-writer")
 
-SCHEMA = pa.schema(
-    [
-        ("transaction_id", pa.string()),
-        ("account_id", pa.string()),
-        ("card_id", pa.string()),
-        ("amount", pa.int64()),
-        ("currency", pa.string()),
-        ("merchant_id", pa.string()),
-        ("merchant_category", pa.string()),
-        ("channel", pa.string()),
-        ("country", pa.string()),
-        ("city", pa.string()),
-        ("latitude", pa.float64()),
-        ("longitude", pa.float64()),
-        ("device_id", pa.string()),
-        ("ip_address", pa.string()),
-        ("old_balance", pa.int64()),
-        ("new_balance", pa.int64()),
-        ("transaction_time", pa.string()),
-        ("ingested_at", pa.string()),
-        ("is_fraud_label", pa.int32()),
-    ]
-)
+# Field types keyed by the canonical FIELDS order from generator.model. A change
+# to FIELDS without a matching entry here fails loudly at import (assert below)
+# instead of silently dropping a column from the lake.
+_TYPES = {
+    "transaction_id": pa.string(),
+    "account_id": pa.string(),
+    "card_id": pa.string(),
+    "amount": pa.int64(),
+    "currency": pa.string(),
+    "merchant_id": pa.string(),
+    "merchant_category": pa.string(),
+    "channel": pa.string(),
+    "country": pa.string(),
+    "city": pa.string(),
+    "latitude": pa.float64(),
+    "longitude": pa.float64(),
+    "device_id": pa.string(),
+    "ip_address": pa.string(),
+    "old_balance": pa.int64(),
+    "new_balance": pa.int64(),
+    "transaction_time": pa.timestamp("ms"),
+    "ingested_at": pa.timestamp("ms"),
+    "is_fraud_label": pa.int32(),
+}
+
+assert set(_TYPES) == set(FIELDS), "lake_writer type map and FIELDS drifted"
+
+SCHEMA = pa.schema([(name, _TYPES[name]) for name in FIELDS])
+
+
+def _naive_utc(value):
+    """ISO timestamp string -> naive UTC datetime for pa.timestamp('ms')."""
+    dt = parse_iso(value)
+    return None if dt is None else dt.replace(tzinfo=None)
 
 
 def filesystem():
@@ -83,7 +95,10 @@ def main():
     rows, last_flush = [], time.time()
 
     for message in consumer:
-        rows.append({name: message.value.get(name) for name in SCHEMA.names})
+        row = {name: message.value.get(name) for name in SCHEMA.names}
+        row["transaction_time"] = _naive_utc(row["transaction_time"])
+        row["ingested_at"] = _naive_utc(row["ingested_at"])
+        rows.append(row)
         if time.time() - last_flush >= cfg.lake_flush_sec or len(rows) >= 50000:
             flush(fs, rows)
             # commit only after the file is durable: at-least-once, never a hole

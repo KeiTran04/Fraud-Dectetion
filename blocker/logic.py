@@ -33,9 +33,24 @@ def alert_outcome(alert, auto_block_risk, review_risk):
     return False, "PENDING"
 
 
+UNBLOCK_CARD = """
+UPDATE cards_state SET status = 'ACTIVE', released_at = now()
+WHERE card_id = %s AND status = 'BLOCKED' AND reason_alert_id = %s
+"""
+
+
 def block_card(conn, card_id, alert_id):
     """Block now; returns True only if this call actually changed the card."""
     return conn.execute(BLOCK_CARD, (card_id, alert_id)).rowcount > 0
+
+
+def unblock_card(conn, card_id, alert_id):
+    """Release a card only while it is still blocked by this alert.
+
+    `reason_alert_id` guard means marking one alert "fp" cannot release a card
+    that a different, still-valid alert has since blocked.
+    """
+    return conn.execute(UNBLOCK_CARD, (card_id, alert_id)).rowcount > 0
 
 
 def consume_batch(conn, tp, messages, consumer, apply):
@@ -63,13 +78,9 @@ def consume_batch(conn, tp, messages, consumer, apply):
 
 
 def purge_old(conn, hours):
-    """Delete alerts (and audit rows) older than `hours`. Returns counts."""
-    alerts = conn.execute(
+    """Delete alerts older than `hours`; the audit_log is the compliance trail
+    and is never purged (spec 14.6). Returns the number of alerts deleted."""
+    return conn.execute(
         "DELETE FROM alerts WHERE created_at < now() - make_interval(hours => %s)",
         (hours,),
     ).rowcount
-    audit = conn.execute(
-        "DELETE FROM audit_log WHERE created_at < now() - make_interval(hours => %s)",
-        (hours,),
-    ).rowcount
-    return alerts, audit

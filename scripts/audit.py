@@ -43,27 +43,16 @@ def show(title, rows, headers):
         print("  " + "  ".join(f"{str(v):<20}" for v in row))
 
 
-def _scan_bounds(start, end):
-    """Loose ISO-string bounds for Parquet file/row-group pruning.
-
-    `iso()` drops '.000000', so comparing against a fractional bound would
-    order '...:00Z' after '...:00.500000Z'. Plain second prefixes sort before
-    every timestamp in that second, so widen by one second; SQL keeps the
-    exact [start, end) window.
-    """
+def lake_view_sql(pattern, start, end):
+    """SQL view over a loose superset of the window, so Parquet min/max pruning
+    can use the native timestamp column; `load_txns` applies the exact
+    [start, end) window afterwards."""
     lo = start.strftime("%Y-%m-%dT%H:%M:%S")
     hi = (end + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
-    return lo, hi
-
-
-def lake_view_sql(pattern, start, end):
-    """SQL view over the exact lake window; bounds also push into Parquet stats."""
-    lo, hi = _scan_bounds(start, end)
     return f"""CREATE OR REPLACE VIEW lake_raw AS
         SELECT * FROM read_parquet({sql_str(pattern)}, hive_partitioning=true)
-        WHERE ingested_at >= {sql_str(lo)} AND ingested_at < {sql_str(hi)}
-          AND epoch(CAST(ingested_at AS TIMESTAMP)) >= {start.timestamp():.6f}
-          AND epoch(CAST(ingested_at AS TIMESTAMP)) < {end.timestamp():.6f}"""
+        WHERE ingested_at >= TIMESTAMP {sql_str(lo)}
+          AND ingested_at < TIMESTAMP {sql_str(hi)}"""
 
 
 def lake_start(start):

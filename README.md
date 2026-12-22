@@ -189,7 +189,7 @@ Chạy thật, không mock. Lần đo lại **2026-12-19**, Docker Desktop trên
 
 Vẫn đúng từ các lần đo trước (không đổi code liên quan): alert trùng `alert_id` = 0;
 auto-block mất thẻ = 0; late alert review qua API `decision=block` → `AUTO_BLOCKED`,
-thẻ `BLOCKED`; purge xoá đúng alert/audit cũ; kill/restart Flink tự restore checkpoint
+thẻ `BLOCKED`; purge xoá đúng alert cũ (audit_log giữ lại); kill/restart Flink tự restore checkpoint
 hoàn chỉnh, chạy tiếp không trùng/không mất block.
 
 ## Giới hạn đã biết
@@ -245,10 +245,11 @@ hoàn chỉnh, chạy tiếp không trùng/không mất block.
   commit một transaction Postgres, offset Kafka commit sau khi Postgres commit (crash giữa
   hai bước → redeliver, idempotent theo `alert_id`).
 - **Retention:** `ALERT_RETENTION_HOURS` (mặc định 24, `0` = giữ mãi); thread purge chạy
-  mỗi 10 phút, xoá `alerts` và `audit_log` cũ hơn ngưỡng (không đổi `cards_state`, thẻ đang
-  khoá vẫn khoá). Index `created_at` cho hai bảng nằm trong `sql/001_schema.sql` — volume
-  Postgres cũ phải `docker compose down -v` hoặc tự `CREATE INDEX`. Khoảng trước lần purge
-  đầu (và 10 phút giữa các lần) bảng vẫn phình theo lưu lượng.
+  mỗi 10 phút, xoá `alerts` cũ hơn ngưỡng (không đổi `cards_state`, thẻ đang khoá vẫn khoá).
+  `audit_log` là dấu vết tuân thủ (who/when/why) nên **không bao giờ bị purge**. Index
+  `created_at` cho bảng `alerts` nằm trong `sql/001_schema.sql` — volume Postgres cũ phải
+  `docker compose down -v` hoặc tự `CREATE INDEX`. Khoảng trước lần purge đầu (và 10 phút
+  giữa các lần) bảng vẫn phình theo lưu lượng.
 - Kill-TM test = `docker compose restart flink`; job tự restore checkpoint **hoàn chỉnh** mới
   nhất (checkpoint dở dang không có `_metadata` nên bị bỏ qua — đây là bug đã gặp và đã fix).
   Sau restart, job replay backlog; `verify.py` sẽ báo p95 cao cho tới khi đuổi kịp (~1–3 phút

@@ -253,8 +253,8 @@ def summary_rows(con, raw_glob, dt_str, hour):
                CAST(sum(CASE WHEN is_fraud_label = 1 THEN 1 ELSE 0 END) AS BIGINT) AS fraud_rows,
                CAST(sum(amount) AS BIGINT) AS amount_sum,
                CAST(count(DISTINCT card_id) AS BIGINT) AS card_count,
-               min(ingested_at) AS min_ingested_at,
-               max(ingested_at) AS max_ingested_at
+               CAST(min(ingested_at) AS VARCHAR) AS min_ingested_at,
+               CAST(max(ingested_at) AS VARCHAR) AS max_ingested_at
         FROM read_parquet({sql_str(raw_glob)}, hive_partitioning=false)
         GROUP BY GROUPING SETS ((merchant_category), ())
         ORDER BY is_total DESC, merchant_category NULLS LAST

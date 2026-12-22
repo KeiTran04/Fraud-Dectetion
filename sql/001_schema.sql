@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS audit_created ON audit_log (created_at);  -- retention purge
+-- audit_log is never purged (compliance trail); index kept for any time-range
+-- lookup an operator may run, but no code currently queries it.
+CREATE INDEX IF NOT EXISTS audit_created ON audit_log (created_at);
 
 -- Lake maintenance (jobs/lake_maintenance.py): S3 growth, job runs, retention.
 CREATE TABLE IF NOT EXISTS lake_storage_stats (

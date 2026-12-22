@@ -5,7 +5,6 @@ import pytest
 from jobs.duckdb_utils import insert_rows
 from scripts.audit import (
     QUALITY_HEADERS,
-    _scan_bounds,
     lake_start,
     lake_view_sql,
     load_txns,
@@ -13,40 +12,14 @@ from scripts.audit import (
 )
 
 
-def test_scan_bounds_are_loose_superset_of_window():
-    start = datetime(2026, 12, 18, 16, 0, 0, 500000, tzinfo=timezone.utc)
-    end = start + timedelta(hours=24)
-    lo, hi = _scan_bounds(start, end)
-    # Python's isoformat() omits '.000000', so compare both shapes.
-    inside = [
-        "2026-12-18T16:00:00Z",
-        "2026-12-18T16:00:00.499999Z",
-        "2026-12-18T16:00:00.500000Z",
-        "2026-12-18T16:00:00.500001Z",
-        "2026-12-19T16:00:00Z",
-        "2026-12-19T16:00:00.499999Z",
-    ]
-    outside = [
-        "2026-12-18T15:59:59.999999Z",
-        "2026-12-18T15:59:59Z",
-        "2026-12-19T16:00:01Z",
-        "2026-12-19T16:00:02.000001Z",
-        "2026-12-20T00:00:00Z",
-    ]
-    assert all(lo <= s < hi for s in inside)
-    assert all(not (lo <= s < hi) for s in outside)
-
-
-def test_lake_view_sql_applies_loose_and_exact_window():
+def test_lake_view_sql_filters_with_native_timestamp_bounds():
     start = datetime(2026, 12, 18, 16, 0, 0, 500000, tzinfo=timezone.utc)
     end = start + timedelta(hours=2)
     sql = lake_view_sql("s3://bucket/transactions/**/*.parquet", start, end)
     assert "read_parquet('s3://bucket/transactions/**/*.parquet'" in sql
     assert "hive_partitioning=true" in sql
-    assert "ingested_at >= '2026-12-18T16:00:00'" in sql
-    assert "ingested_at < '2026-12-18T18:00:01'" in sql
-    assert f">= {start.timestamp():.6f}" in sql
-    assert f"< {end.timestamp():.6f}" in sql
+    assert "ingested_at >= TIMESTAMP '2026-12-18T16:00:00'" in sql
+    assert "ingested_at < TIMESTAMP '2026-12-18T18:00:01'" in sql
 
 
 def test_insert_rows_chunks_with_parameters():

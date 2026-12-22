@@ -1,9 +1,11 @@
 from blocker.logic import (
     BLOCK_CARD,
+    UNBLOCK_CARD,
     alert_outcome,
     block_card,
     consume_batch,
     purge_old,
+    unblock_card,
 )
 
 
@@ -76,6 +78,20 @@ def test_block_card_reports_when_already_blocked():
     assert block_card(_Conn(rowcount=0), "CARD_1", "a1") is False
 
 
+def test_unblock_card_reports_when_it_released():
+    assert unblock_card(_Conn(rowcount=1), "CARD_1", "a1") is True
+
+
+def test_unblock_card_reports_noop_when_not_blocked_by_that_alert():
+    assert unblock_card(_Conn(rowcount=0), "CARD_1", "a1") is False
+
+
+def test_unblock_sql_only_releases_the_blocking_alert():
+    # fp must not release a card blocked for a different reason.
+    assert "reason_alert_id = %s" in UNBLOCK_CARD
+    assert "status = 'ACTIVE'" in UNBLOCK_CARD
+
+
 class _Msg:
     def __init__(self, offset, value):
         self.offset = offset
@@ -143,10 +159,10 @@ def test_batch_failure_rolls_back_and_rewinds_to_the_batch_start():
     assert consumer.seeks == [(tp, 10)]
 
 
-def test_purge_old_deletes_alerts_and_audit_by_age():
+def test_purge_old_deletes_alerts_but_never_the_audit_trail():
     conn = _Conn(rowcount=7)
-    assert purge_old(conn, 24) == (7, 7)
+    assert purge_old(conn, 24) == 7
     sqls = [sql for sql, _ in conn.calls]
     assert any("DELETE FROM alerts" in s for s in sqls)
-    assert any("DELETE FROM audit_log" in s for s in sqls)
+    assert all("DELETE FROM audit_log" not in s for s in sqls)
     assert all(params == (24,) for _, params in conn.calls)

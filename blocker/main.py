@@ -18,7 +18,13 @@ from fastapi.responses import JSONResponse
 from kafka import OffsetAndMetadata
 from pydantic import BaseModel
 
-from blocker.logic import alert_outcome, block_card, consume_batch, purge_old
+from blocker.logic import (
+    alert_outcome,
+    block_card,
+    consume_batch,
+    purge_old,
+    unblock_card,
+)
 from common import connect_db, ensure_topics, new_consumer
 from settings import cfg
 
@@ -177,7 +183,8 @@ def consume_forever():
 
 
 def purge_forever():
-    """Keep the alerts table bounded; runs every 10 minutes."""
+    """Keep the alerts table bounded; runs every 10 minutes. The audit_log is
+    the compliance trail and is intentionally never purged."""
     hours = cfg.alert_retention_hours
     if hours <= 0:
         return
@@ -186,8 +193,8 @@ def purge_forever():
             with connect_db() as conn:
                 purged = purge_old(conn, hours)
                 conn.commit()
-            if any(purged):
-                log.info("purged %d alerts, %d audit rows older than %dh", *purged, hours)
+            if purged:
+                log.info("purged %d alerts older than %dh", purged, hours)
         except Exception:
             log.exception("purge failed, will retry")
         time.sleep(600)
@@ -276,6 +283,8 @@ def review(alert_id: str, body: Review):
             raise HTTPException(404, "unknown or already reviewed alert")
         if body.decision == "block":
             block_card(conn, row[0], alert_id)
+        else:
+            unblock_card(conn, row[0], alert_id)
         conn.execute(
             """INSERT INTO audit_log (alert_id, actor, action, note)
                VALUES (%s, %s, %s, %s)""",
