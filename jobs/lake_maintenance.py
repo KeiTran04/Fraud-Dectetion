@@ -243,25 +243,41 @@ def collect_storage_stats(
 
 
 def summary_rows(con, raw_glob, dt_str, hour):
-    sql = f"""
-        SELECT CAST(? AS VARCHAR) AS dt,
-               CAST(? AS INTEGER) AS hour,
-               merchant_category,
-               GROUPING(merchant_category) = 1 AS is_total,
-               CAST(count(*) AS BIGINT) AS row_count,
-               CAST(count(DISTINCT transaction_id) AS BIGINT) AS distinct_txns,
-               CAST(sum(CASE WHEN is_fraud_label = 1 THEN 1 ELSE 0 END) AS BIGINT) AS fraud_rows,
-               CAST(sum(amount) AS BIGINT) AS amount_sum,
-               CAST(count(DISTINCT card_id) AS BIGINT) AS card_count,
-               CAST(min(ingested_at) AS VARCHAR) AS min_ingested_at,
-               CAST(max(ingested_at) AS VARCHAR) AS max_ingested_at
-        FROM read_parquet({sql_str(raw_glob)}, hive_partitioning=false)
-        GROUP BY GROUPING SETS ((merchant_category), ())
-        ORDER BY is_total DESC, merchant_category NULLS LAST
+    """One row per merchant_category plus one grand-total row.
+
+    Two queries instead of `GROUPING SETS`: `GROUPING SETS` combined with the
+    `count(DISTINCT ...)` aggregates made DuckDB materialise the whole hour at
+    once and blow the 128MB limit. Each query below streams, so memory stays
+    flat no matter how many rows an hour holds.
     """
-    cur = con.execute(sql, [dt_str, hour])
+    agg = """
+        CAST(count(*) AS BIGINT) AS row_count,
+        CAST(count(DISTINCT transaction_id) AS BIGINT) AS distinct_txns,
+        CAST(sum(CASE WHEN is_fraud_label = 1 THEN 1 ELSE 0 END) AS BIGINT) AS fraud_rows,
+        CAST(sum(amount) AS BIGINT) AS amount_sum,
+        CAST(count(DISTINCT card_id) AS BIGINT) AS card_count,
+        CAST(min(ingested_at) AS VARCHAR) AS min_ingested_at,
+        CAST(max(ingested_at) AS VARCHAR) AS max_ingested_at
+    """
+    source = f"FROM read_parquet({sql_str(raw_glob)}, hive_partitioning=false)"
+    total = f"""
+        SELECT CAST(? AS VARCHAR) AS dt, CAST(? AS INTEGER) AS hour,
+               NULL AS merchant_category, TRUE AS is_total, {agg}
+        {source}
+    """
+    by_category = f"""
+        SELECT CAST(? AS VARCHAR) AS dt, CAST(? AS INTEGER) AS hour,
+               merchant_category, FALSE AS is_total, {agg}
+        {source}
+        GROUP BY merchant_category
+        ORDER BY merchant_category NULLS LAST
+    """
+    cur = con.execute(total, [dt_str, hour])
     names = [d[0] for d in cur.description]
-    return [dict(zip(names, row)) for row in cur.fetchall()]
+    rows = [dict(zip(names, row)) for row in cur.fetchall()]
+    cur = con.execute(by_category, [dt_str, hour])
+    rows += [dict(zip(names, row)) for row in cur.fetchall()]
+    return rows
 
 
 LAKE_STATS_TABLE_DDL = """
@@ -471,25 +487,29 @@ def run_once(fs=None, now=None, record=True):
                 if partition_start(*part) + timedelta(hours=1) <= closed_before
             ]
             if due:
-                with tempfile.TemporaryDirectory(prefix="lake-maint-") as tmpdir:
-                    con = duckdb.connect()
-                    try:
-                        configure_duckdb(
-                            con,
-                            cfg.minio_endpoint,
-                            cfg.minio_access_key,
-                            cfg.minio_secret_key,
-                            memory_limit="128MB",
-                            temp_directory=tmpdir,
-                        )
-                        for part, infos in due:
-                            out_path = summary_object_path(*part)
-                            if _summary_current(fs, out_path, infos):
-                                continue
-                            write_summary(fs, con, *part)
-                            result["summary_built"] += 1
-                    finally:
-                        con.close()
+                try:
+                    with tempfile.TemporaryDirectory(prefix="lake-maint-") as tmpdir:
+                        con = duckdb.connect()
+                        try:
+                            configure_duckdb(
+                                con,
+                                cfg.minio_endpoint,
+                                cfg.minio_access_key,
+                                cfg.minio_secret_key,
+                                memory_limit="128MB",
+                                temp_directory=tmpdir,
+                            )
+                            for part, infos in due:
+                                out_path = summary_object_path(*part)
+                                if _summary_current(fs, out_path, infos):
+                                    continue
+                                write_summary(fs, con, *part)
+                                result["summary_built"] += 1
+                        finally:
+                            con.close()
+                except Exception:
+                    # summary is best-effort: never let it block retention below
+                    log.exception("summary failed; continuing with retention")
 
             for info in expired:
                 fs.delete_file(info.path)

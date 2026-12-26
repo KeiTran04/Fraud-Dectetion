@@ -18,8 +18,8 @@ def test_lake_view_sql_filters_with_native_timestamp_bounds():
     sql = lake_view_sql("s3://bucket/transactions/**/*.parquet", start, end)
     assert "read_parquet('s3://bucket/transactions/**/*.parquet'" in sql
     assert "hive_partitioning=true" in sql
-    assert "ingested_at >= TIMESTAMP '2026-12-18T16:00:00'" in sql
-    assert "ingested_at < TIMESTAMP '2026-12-18T18:00:01'" in sql
+    assert "CAST(ingested_at AS TIMESTAMP) >= TIMESTAMP '2026-12-18T16:00:00'" in sql
+    assert "CAST(ingested_at AS TIMESTAMP) < TIMESTAMP '2026-12-18T18:00:01'" in sql
 
 
 def test_insert_rows_chunks_with_parameters():

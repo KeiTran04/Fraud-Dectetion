@@ -44,15 +44,15 @@ def show(title, rows, headers):
 
 
 def lake_view_sql(pattern, start, end):
-    """SQL view over a loose superset of the window, so Parquet min/max pruning
-    can use the native timestamp column; `load_txns` applies the exact
-    [start, end) window afterwards."""
+    """SQL view over a loose superset of the window; `load_txns` applies the
+    exact [start, end) window afterwards. The CAST keeps pruning on the native
+    timestamp column and still reads pre-migration files (string ingested_at)."""
     lo = start.strftime("%Y-%m-%dT%H:%M:%S")
     hi = (end + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S")
     return f"""CREATE OR REPLACE VIEW lake_raw AS
         SELECT * FROM read_parquet({sql_str(pattern)}, hive_partitioning=true)
-        WHERE ingested_at >= TIMESTAMP {sql_str(lo)}
-          AND ingested_at < TIMESTAMP {sql_str(hi)}"""
+        WHERE CAST(ingested_at AS TIMESTAMP) >= TIMESTAMP {sql_str(lo)}
+          AND CAST(ingested_at AS TIMESTAMP) < TIMESTAMP {sql_str(hi)}"""
 
 
 def lake_start(start):

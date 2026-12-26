@@ -283,6 +283,56 @@ def test_run_once_summarizes_expired_partition_before_retention_deletes_it(
     assert result["status"] == "ok"
 
 
+def test_run_once_retention_runs_even_when_summary_fails(monkeypatch):
+    pytest.importorskip("duckdb")
+    now = datetime(2026, 12, 20, 16, 0, tzinfo=timezone.utc)
+    old_path = (
+        "fraud-warehouse/transactions/dt=2026-12-18/hour=15/part-old.parquet"
+    )
+    files = [SimpleNamespace(path=old_path, mtime=now, size=10)]
+    events = []
+
+    def fake_list_parquet(fs, base):
+        return list(files)
+
+    def fake_delete_file(path):
+        events.append(("delete", path))
+        files[:] = [info for info in files if info.path != path]
+
+    class FakeFS:
+        delete_file = staticmethod(fake_delete_file)
+
+    def fake_write_summary(fs, con, dt_str, hour):
+        events.append(("summary", dt_str, hour))
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lake_maintenance, "list_parquet", fake_list_parquet)
+    monkeypatch.setattr(lake_maintenance, "write_summary", fake_write_summary)
+    monkeypatch.setattr(lake_maintenance, "_summary_current", lambda *a, **k: False)
+    monkeypatch.setattr(lake_maintenance, "configure_duckdb", lambda *a, **k: None)
+    monkeypatch.setattr(lake_maintenance, "lake_lock", lambda: nullcontext(), raising=False)
+    monkeypatch.setattr(
+        lake_maintenance,
+        "collect_storage_stats",
+        lambda *a, **k: {
+            "raw_bytes": 0,
+            "raw_files": 0,
+            "small_files": 0,
+            "summary_files": 0,
+            "summary_bytes": 0,
+            "oldest_partition": None,
+            "newest_file_age_sec": None,
+        },
+    )
+
+    # a failing summary must not raise the run, and must not skip retention
+    result = lake_maintenance.run_once(fs=FakeFS(), now=now, record=False)
+
+    assert ("delete", old_path) in events
+    assert result["retention_deleted_files"] == 1
+    assert result["status"] == "ok"
+
+
 def test_cleanup_lake_tmp_deletes_only_old_objects(tmp_path):
     pafs = pytest.importorskip("pyarrow.fs")
     import os
